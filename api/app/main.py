@@ -201,7 +201,7 @@ async def lifespan(app: FastAPI):
         for node in NODES
     }
     _init_label_sets()
-    app.state.ingestor = Ingestor(settings, metrics)
+    app.state.ingestor = Ingestor(settings, metrics, app.state.db)
     watchers = [
         asyncio.create_task(storage_watch(app)),
         asyncio.create_task(db_watch(app)),

@@ -27,7 +27,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import hklib
+from . import custody, hklib
 
 MAX_BODY_BYTES = 8 * 1024 * 1024      # 500 événements de 4 096 caractères tiennent largement
 MAX_EVENTS = 500
@@ -248,8 +248,9 @@ class RejectionLog:
 # --- chaîne des contrôles --------------------------------------------------------------
 
 class Ingestor:
-    def __init__(self, settings, metrics) -> None:
+    def __init__(self, settings, metrics, pool=None) -> None:
         self.settings = settings
+        self.pool = pool
         self.metrics = metrics
         self.window = PowWindow()
         self.rejections = RejectionLog()
@@ -281,6 +282,7 @@ class Ingestor:
         return rejected.code, {"status": "rejected", "cause": rejected.cause, "detail": MESSAGES[rejected.cause]}
 
     async def handle(self, raw: bytes, client_ip: str) -> tuple[int, dict]:
+        started = time.perf_counter()          # le corps est déjà entièrement reçu
         body = decode_body(raw)
         received = len(body["logs"]) if type(body) is dict and type(body.get("logs")) is list else 0
         self.metrics.logs_received.inc(received)
@@ -293,9 +295,30 @@ class Ingestor:
             fingerprint = self.check_key(body)                           # 4
             self.check_signature(body, fingerprint, payload)             # 5
             check_clock(created_at)                                      # 6
+            leaves = [hashlib.sha256(c).digest() for c in canon]
+            link = custody.Link(
+                batch_id=body["batch_id"], source_module=body["source_module"],
+                key_fingerprint=fingerprint, created_at=body["created_at"],
+                event_count=len(canon), payload_hash=body["payload_hash"],
+                merkle_root=hklib.merkle_root(leaves),
+                pow_nonce=body["pow_nonce"], pow_difficulty=body["pow_difficulty"])
+            try:
+                async with self.pool.connection(timeout=5) as conn:
+                    async with conn.transaction():
+                        previous, current = await custody.append(conn, link)   # 7 (rejeu)
+            except custody.Replay:
+                raise Rejected(409, "replay") from None
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôle 7 en cours de développement (V1)"}
+        except Exception:  # noqa: BLE001 - base indisponible : rien n'est écrit, le client peut réessayer
+            self.metrics.batches.labels(result="error").inc()
+            return 503, {"status": "error", "detail": "stockage indisponible"}
+
+        self.metrics.ingestion_seconds.observe(time.perf_counter() - started)
+        self.metrics.logs_accepted.inc(link.event_count)
+        self.metrics.batches.labels(result="accepted").inc()
+        return 202, {"status": "accepted", "batch_id": link.batch_id, "event_count": link.event_count,
+                     "merkle_root": link.merkle_root, "previous_hash": previous, "current_hash": current}
 
     def check_signature(self, body: dict, fingerprint: str, payload: bytes) -> None:
         """Contrôle 5 : ECDSA P-256/SHA-256 (DER, Base64) sur les octets du tableau `logs` canonique.

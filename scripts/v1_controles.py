@@ -113,7 +113,7 @@ def send(url: str, payload) -> tuple[int, dict]:
 
 
 def build_cases() -> list[tuple[str, int, int, str | None, object]]:
-    """(nom, contrôle qui doit échouer [8 = accepté], code, cause, lot)."""
+    """(nom, contrôle qui tranche, code, cause, lot)."""
     t = now()
     valid = fresh()
     multi_struct_pow = bad_pow(fresh())
@@ -142,9 +142,26 @@ def build_cases() -> list[tuple[str, int, int, str | None, object]]:
         ("horloge : -5 min", 6, 422, "clock", fresh(created_at=t - timedelta(minutes=5))),
         ("horloge : +5 min", 6, 422, "clock", fresh(created_at=t + timedelta(minutes=5))),
         ("corpus 08 : horloge +10 ans", 6, 422, "clock", corpus("08-clock-skew-future.json")),
-        ("lot valide", 8, 202, None, valid),
+        ("lot valide (accepté une fois les 7 contrôles codés)", 7, 202, None, valid),
         ("rejeu du lot valide", 7, 409, "replay", valid),
     ]
+
+
+def race(url: str, copies: int = 20) -> int:
+    """Le même lot envoyé N fois en même temps : exactement un 202, les autres 409, un seul maillon."""
+    import concurrent.futures
+    batch = fresh()
+    before = counts()
+    with concurrent.futures.ThreadPoolExecutor(copies) as pool:
+        codes = sorted(code for code, _ in pool.map(lambda _: send(url, batch), range(copies)))
+    time.sleep(0.5)
+    d_cus = counts()[1] - before[1]
+    d_rej = counts()[2] - before[2]
+    ok = codes == [202] + [409] * (copies - 1) and d_cus == 1 and d_rej == copies - 1
+    print(f"\ncourse : {copies} copies simultanées du même lot -> "
+          f"{codes.count(202)} x 202, {codes.count(409)} x 409, Δcustody={d_cus}, Δrejections={d_rej}  "
+          f"{'OK' if ok else 'ÉCHEC'}")
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -175,6 +192,8 @@ def main() -> int:
         exp = f"{code} {cause or ''}".strip()
         got = f"{got_code} {body.get('cause') or ''}".strip()
         print(f"{name:42} {exp:16} {got:16} {d_ev:>4} {d_cus:>4} {d_rej:>4}  {'OK' if ok else 'ÉCHEC'}")
+    if args.etape >= 7:
+        failures += race(args.url)
     minio_after = minio_counts()
     print(f"\nobjets MinIO avant : {minio_before}\nobjets MinIO après : {minio_after}")
     failures += minio_before != minio_after
