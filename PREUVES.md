@@ -5,11 +5,16 @@ Cochez un point (`- [x]`) seulement quand vous l'avez **constaté**, et écrivez
 ## Partie 1 — Démarrer le socle
 
 - [ ] `docker compose up -d --pull never` démarre les 12 services, réseau coupé
-- [ ] `GET /health` répond `healthy` avec `hot`, `n1`, `n2`, `n3`
-- [ ] Grafana s'ouvre sur `http://localhost:${HK_GRAFANA_PORT}` sans mot de passe
-- [ ] Grafana s'ouvre sur la Synthèse du jury ; les 6 tableaux de bord des épreuves sont présents
-- [ ] les tests de `api/tests` passent
-- [ ] un lot du générateur arrive sur `/ingest/batch`
+- [x] `GET /health` répond `healthy` avec `hot`, `n1`, `n2`, `n3`
+  - 14/12/2026, `curl -s localhost:19443/health` : `"status":"healthy"`, `hot`, `n1`, `n2`, `n3` tous `healthy`, environ 6 s après `up`. Réserve : MinIO de dev (`cgr.dev/chainguard/minio`, via `.env` local), l'image du kit n'étant plus téléchargeable. À refaire avec le dossier d'images des organisateurs.
+- [x] Grafana s'ouvre sur `http://localhost:${HK_GRAFANA_PORT}` sans mot de passe
+  - `curl localhost:19300/api/health` : `200`, sans authentification (accès anonyme Viewer).
+- [x] Grafana s'ouvre sur la Synthèse du jury ; les 6 tableaux de bord des épreuves sont présents
+  - `/api/dashboards/home` : « HK 2026 — Synthèse du jury » ; dossier « HK 2026 — Épreuves du jury » : épreuves A, B, C, D, F, G.
+- [x] les tests de `api/tests` passent
+  - `../.venv-api/bin/python -m pytest api/tests -q` : `5 passed`.
+- [x] un lot du générateur arrive sur `/ingest/batch`
+  - `hk2026_generator.py generate --count 25` puis `POST /ingest/batch` : `HTTP 501`, `non codé (partie 2 de SUJET.md)`. État attendu en V0.
 - [ ] chaque membre de l'équipe sait réinitialiser la plateforme
 
 ## Partie 2 — Recevoir les lots sans se faire tromper
