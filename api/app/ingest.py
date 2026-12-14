@@ -20,7 +20,7 @@ import json
 import re
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -33,6 +33,7 @@ MAX_BODY_BYTES = 8 * 1024 * 1024      # 500 événements de 4 096 caractères ti
 MAX_EVENTS = 500
 MAX_POW_NONCE = 2**63 - 1             # custody.pow_nonce est un bigint
 
+CLOCK_TOLERANCE_SECONDS = 120         # « à moins de 120 s » : strictement inférieur
 POW_WINDOW_SECONDS = 1.0
 POW_THRESHOLD_EVENTS = 20_000         # au-delà (strictement), 8 bits ; sinon 6
 POW_BITS_NORMAL = 6
@@ -170,6 +171,15 @@ def check_payload_hash(body: dict) -> tuple[list[bytes], bytes]:
     return canon, payload
 
 
+# --- contrôle 6 : fraîcheur ----------------------------------------------------------
+
+def check_clock(created_at: datetime, now: datetime | None = None) -> None:
+    """Contrôle 6 : `created_at` à moins de 120 s de l'horloge du serveur, passé ou futur."""
+    now = datetime.now(timezone.utc) if now is None else now
+    if not abs((created_at - now).total_seconds()) < CLOCK_TOLERANCE_SECONDS:
+        raise Rejected(422, "clock")
+
+
 # --- fenêtre glissante de la preuve de travail -------------------------------------
 
 class PowWindow:
@@ -277,14 +287,15 @@ class Ingestor:
         self.window.add(received)
         self.publish_window()
         try:
-            check_structure(body, raw)                                   # 1
+            created_at = check_structure(body, raw)                      # 1
             self.check_pow(body)                                         # 2
             canon, payload = check_payload_hash(body)                    # 3
             fingerprint = self.check_key(body)                           # 4
             self.check_signature(body, fingerprint, payload)             # 5
+            check_clock(created_at)                                      # 6
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôles 6 et 7 en cours de développement (V1)"}
+        return 501, {"status": "pending", "detail": "contrôle 7 en cours de développement (V1)"}
 
     def check_signature(self, body: dict, fingerprint: str, payload: bytes) -> None:
         """Contrôle 5 : ECDSA P-256/SHA-256 (DER, Base64) sur les octets du tableau `logs` canonique.

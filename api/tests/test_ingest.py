@@ -288,3 +288,27 @@ def test_corpus_04_signature_invalide():
     with pytest.raises(Rejected) as info:
         _check_signature(b)
     assert info.value.cause == "signature"
+
+
+# --- contrôle 6 : horloge --------------------------------------------------------------------
+
+@pytest.mark.parametrize("offset, accepted", [
+    (0, True), (-119.999, True), (119.999, True),
+    (-120, False), (120, False), (-300, False), (300, False),
+])
+def test_fenetre_de_120_secondes(offset, accepted):
+    from datetime import datetime, timedelta, timezone
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    created = now + timedelta(seconds=offset)
+    if accepted:
+        ingest.check_clock(created, now=now)
+    else:
+        with pytest.raises(Rejected) as info:
+            ingest.check_clock(created, now=now)
+        assert (info.value.code, info.value.cause) == (422, "clock")
+
+
+def test_fuseau_decale_compte_en_utc():
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    ingest.check_clock(ingest.parse_datetime("2026-12-14T14:00:30+02:00"), now=now)   # 30 s d'écart
