@@ -46,3 +46,69 @@ L'objectif du sujet (p99 ≤ 50 ms à 15 000 év/s) n'est **pas atteint**.
 - Les migrations 001, 002 et 003 s'appliquent sans erreur sur une base neuve.
 
 **Point d'attention.** Un `batch_id` envoyé en majuscules est rangé en minuscules par PostgreSQL (type `uuid`). Le hash porte sur la chaîne reçue : un recalcul depuis la base doit en tenir compte.
+
+## Profil sous charge : où passent les 38 à 41 ms par lot
+
+*Mesuré avant toute modification. Charge : 2 × 7 500 év/s visés, générateur sur `taskset -c 3`, version C.*
+
+**La limite de CPU s'applique bien.**
+
+| Niveau | Valeur constatée |
+| --- | --- |
+| Compose | `cpus: 1.5` |
+| Docker | `NanoCpus=1500000000` |
+| cgroup | `cpu.max = 150000 100000` |
+
+Pendant la mesure profilée, le noyau a bridé l'API 16 fois, pour 0,63 s au total. Le CPU échantillonné ne dépasse jamais 153 %.
+
+**Deux instruments, deux rôles.**
+
+- `cProfile` a été activé dans l'API par un correctif temporaire, non commité. Il mesure le temps écoulé, dont 16 s d'attente dans `epoll`, et pénalise le code fait de nombreux petits appels. Il sert à **localiser**.
+- Un chronomètre `perf_counter` par étape, sans profileur, donne les **durées réelles**.
+- Le CPU total vient du cgroup : **41 ms par lot**.
+
+| Étape | ms/lot (chronomètre) | Constat |
+| --- | ---: | --- |
+| 1a `json.loads` | 4,65 | C, incompressible |
+| 1b structure | 5,24 | Python : plus d'un million d'appels à `_is_str` pour 300 lots |
+| 2 PoW, 4 clé, 6 horloge | 0,12 | négligeable |
+| 3 canonisation + SHA-256 du payload | **11,93** | 500 appels à `json.dumps`, et un encodeur reconstruit à chaque appel |
+| 5 signature | 1,16 | dont 0,83 ms de vérification ECDSA |
+| Feuilles Merkle (500 SHA-256) + racine | 3,13 | |
+| **Somme des contrôles** | **≈ 26,2** | |
+| Hors contrôles | ≈ 15 | HTTP et lecture du corps ≈ 2 ms ; scrape `/metrics` ≈ 0,8 ms/lot (38 ms par scrape) ; psycopg ≈ 1 ms ; le reste dans la boucle asyncio |
+
+**L'hypothèse `h11` est fausse** : l'analyse HTTP coûte environ 1 ms par lot.
+
+Le ramasse-miettes est négligeable : 13,19 ms avec, 13,65 ms sans, sur le chemin 1 + 3.
+
+**Le GIL, mesuré hors ligne** (accélération de 4 threads par rapport à 1) :
+
+| Opération | Accélération | GIL |
+| --- | ---: | --- |
+| Vérification ECDSA (`cryptography` 45) | × 0,93 | tenu |
+| SHA-256 du payload (220 Ko) | × 1,35 | relâché en partie |
+| 500 SHA-256 de feuilles | × 0,84 | tenu |
+| Canonisation | × 0,84 | tenue |
+
+**Ordre de grandeur.** À 15 000 év/s, soit 30 lots/s, 41 ms par lot font 1,23 cœur. Un seul processus Python plafonne à 1 cœur : **l'objectif est hors de portée d'un seul processus**, quelles que soient les petites optimisations. V2 ajoutera environ 10 ms par lot : masquage, pseudonymes, chiffrement et insertion des `events`.
+
+## Gains proposés, du moins coûteux au plus coûteux
+
+Aucune dépendance nouvelle dans ces propositions.
+
+| # | Changement | Coût | Gain attendu | Risque |
+| --- | --- | --- | --- | --- |
+| 1 | Canonisation par l'encodeur C de la bibliothèque standard, construit une seule fois (`json.encoder.c_make_encoder`) | ~20 lignes et un test | Hors ligne : 6,5 → 4,0 ms. Sous charge : environ −4 ms | Fonction interne de `json` : retour à `hklib.canonical_json` si elle est absente. Octets identiques à `hklib` à tester (déjà vérifié sur le corpus et des cas piégés) |
+| 2 | Contrôle de structure sans fonctions auxiliaires, tests de type en ligne | ~1 h, les 42 tests de structure servent de filet | 5,2 → environ 3 ms | Faible, couvert par les tests |
+| 3 | Racine Merkle calculée sur place, en réutilisant les feuilles | ~15 lignes | Environ −0,5 ms | Faible ; à comparer avec `hklib.merkle_root` |
+| 4 | Pool de threads pour la signature et les SHA-256 | ~30 lignes | **≤ 0,5 ms**, seulement sur le SHA-256 du payload | **Déconseillé.** La vérification ECDSA garde le GIL (× 0,93), les petits SHA-256 aussi : rien n'est gagné, et on ajoute des changements de contexte |
+| 5 | Un processus de calcul à côté de la boucle (`ProcessPoolExecutor`, bibliothèque standard) qui reçoit les octets bruts, fait les contrôles 1, 3, 5, la racine Merkle (puis le nettoyage de V2) et renvoie un petit résultat. La boucle garde la fenêtre PoW, la base et HTTP | ~½ journée | Retire environ 25 ms par lot de la boucle et utilise le 0,5 vCPU restant du quota. Le coût de transfert (220 Ko aller) est à mesurer | Ordre des contrôles à préserver : la difficulté exigée est fixée à la réception, puis transmise au processus |
+| 6 | 2 workers Uvicorn | ~1 journée | Utilise tout le quota de 1,5 vCPU | Le socle n'y est pas prêt : registre Prometheus multiprocessus, fenêtre PoW partagée, tâches de fond à confier à un seul processus (`docs/V0-decisions.md`, partie 2) |
+
+**Recommandation : 1, puis 2 et 3, mesurer, puis 5.**
+
+- 1 à 3 font descendre le coût à environ 34 ms par lot : c'est utile, mais insuffisant seul.
+- Sans 5 ou 6, un seul processus reste saturé à 30 lots/s, d'autant que V2 ajoute environ 10 ms par lot.
+- 5 coûte moins cher que 6 : il ne touche ni aux métriques ni aux tâches de fond.
+- 4 n'apporte rien.
