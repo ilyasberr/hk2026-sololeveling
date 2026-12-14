@@ -29,12 +29,15 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from minio import Minio
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, disable_created_metrics, generate_latest
 from psycopg_pool import AsyncConnectionPool
 
 from .ingest import Ingestor
 
 BUCKET = "logs"
+
+# Séries *_created inutiles (aucun tableau de bord ne les lit) : /metrics plus court à produire.
+disable_created_metrics()
 NODES = ("n1", "n2", "n3")
 
 
@@ -126,6 +129,11 @@ def _init_label_sets() -> None:
     for result in ("allowed", "denied"):
         metrics.forensic_access.labels(result=result)
     metrics.pow_difficulty.set(6)
+    # Séries à zéro pour les codes 5xx que /ingest/batch peut réellement renvoyer (500 : exception,
+    # 503 : base indisponible). Sans elles, la case « Erreurs du serveur (5xx) » affiche
+    # « pas de mesure » tant qu'aucune erreur n'est survenue, au lieu de 0.
+    for code in ("500", "503"):
+        metrics.http_requests.labels(route="/ingest/batch", method="POST", code=code)
     # Tableau de bord : les compteurs démarrent à 0. hk_chain_valid n'est PAS initialisé :
     # tant que l'équipe ne le calcule pas, Grafana affiche « pas de mesure » plutôt qu'un faux 1.
     metrics.build_info.labels(team=os.environ.get("HK_TEAM_SLUG", "inconnue")).set(1)
@@ -152,22 +160,40 @@ async def check_hot(app: FastAPI) -> dict:
         return {"status": "unhealthy", "detail": type(exc).__name__}
 
 
+STORAGE_WATCH_INTERVAL_S = 2.0       # état des MinIO mesuré toutes les 2 s
+STORAGE_STATE_MAX_AGE_S = 5.0        # au-delà, /health refait une mesure directe
+
+
 async def check_minio(app: FastAPI, node: str) -> dict:
     start = time.perf_counter()
     try:
         ok = await asyncio.wait_for(asyncio.to_thread(app.state.minio[node].bucket_exists, BUCKET), timeout=2)
         status = "healthy" if ok else "degraded"
         metrics.storage_healthy.labels(node=node).set(1 if ok else 0)
-        return {"status": status, "latency_ms": round((time.perf_counter() - start) * 1000, 2)}
+        result = {"status": status, "latency_ms": round((time.perf_counter() - start) * 1000, 2)}
     except Exception as exc:  # noqa: BLE001
         metrics.storage_healthy.labels(node=node).set(0)
-        return {"status": "unhealthy", "detail": type(exc).__name__}
+        result = {"status": "unhealthy", "detail": type(exc).__name__}
+    app.state.storage_state[node] = (result, time.monotonic())
+    return result
+
+
+async def minio_state(app: FastAPI, node: str) -> dict:
+    """État mesuré par storage_watch s'il a moins de 5 s, sinon mesure directe.
+
+    /health ne relance pas 3 appels MinIO à chaque sonde (blackbox toutes les 2 s, healthcheck
+    Docker toutes les 5 s) : moins de CPU, et une réponse rapide même si un MinIO ne répond plus.
+    """
+    cached = app.state.storage_state.get(node)
+    if cached is not None and time.monotonic() - cached[1] <= STORAGE_STATE_MAX_AGE_S:
+        return cached[0]
+    return await check_minio(app, node)
 
 
 async def storage_watch(app: FastAPI) -> None:
     while True:
         await asyncio.gather(*(check_minio(app, node) for node in NODES))
-        await asyncio.sleep(5)
+        await asyncio.sleep(STORAGE_WATCH_INTERVAL_S)
 
 
 async def db_watch(app: FastAPI) -> None:
@@ -194,6 +220,7 @@ async def db_watch(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.settings = settings
+    app.state.storage_state = {}
     app.state.db = AsyncConnectionPool(settings.db_dsn, min_size=2, max_size=10, open=False)
     await app.state.db.open(wait=False)
     app.state.minio = {
@@ -218,25 +245,44 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="HK 2026 - Chronique de confiance", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def http_metrics(request: Request, call_next):
-    """Compte chaque requête par route (gabarit, pas l'URL brute), méthode et code HTTP."""
-    start = time.perf_counter()
-    code = 500
-    try:
-        response = await call_next(request)
-        code = response.status_code
-        return response
-    finally:
-        route = getattr(request.scope.get("route"), "path", "autre")
-        metrics.http_requests.labels(route=route, method=request.method, code=str(code)).inc()
-        metrics.http_duration.labels(route=route).observe(time.perf_counter() - start)
+class HttpMetrics:
+    """Compte chaque requête par route (gabarit, pas l'URL brute), méthode et code HTTP.
+
+    Middleware ASGI pur : mêmes métriques que le @app.middleware("http") du socle, sans le
+    BaseHTTPMiddleware de Starlette et ses flux anyio (~2 ms par lot au profil, docs/V1-mesures.md).
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        start = time.perf_counter()
+        code = 500
+
+        async def send_with_status(message) -> None:
+            nonlocal code
+            if message["type"] == "http.response.start":
+                code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_status)
+        finally:
+            route = getattr(scope.get("route"), "path", "autre")
+            metrics.http_requests.labels(route=route, method=scope["method"], code=str(code)).inc()
+            metrics.http_duration.labels(route=route).observe(time.perf_counter() - start)
+
+
+app.add_middleware(HttpMetrics)
 
 
 @app.get("/health")
 async def health(request: Request):
     hot = await check_hot(request.app)
-    nodes = await asyncio.gather(*(check_minio(request.app, node) for node in NODES))
+    nodes = await asyncio.gather(*(minio_state(request.app, node) for node in NODES))
     dependencies = {"hot": hot, **dict(zip(NODES, nodes))}
     states = [dep["status"] for dep in dependencies.values()]
     if hot["status"] != "healthy":

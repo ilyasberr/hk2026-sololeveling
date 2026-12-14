@@ -62,7 +62,9 @@ services:
     networks: [application, data]
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
+      # Même contrôle (/health doit répondre 200), sans importer urllib : ~340 ms de CPU par appel
+      # avec urllib, prélevés sur le quota de l'API toutes les 5 s (mesuré, docs/V1-mesures.md).
+      test: ["CMD", "python", "-c", 'import socket,sys; s=socket.create_connection(("localhost",8080),2); s.sendall(b"GET /health HTTP/1.0\r\n\r\n"); sys.exit(0 if s.recv(16).startswith(b"HTTP/1.1 200") else 1)']
       interval: 5s
       timeout: 3s
       retries: 24

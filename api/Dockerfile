@@ -13,6 +13,10 @@ WORKDIR /srv
 COPY vendor/wheels/ /wheels/
 COPY api/requirements.txt /srv/requirements.txt
 RUN pip install --no-cache-dir --no-index --find-links /wheels -r /srv/requirements.txt
+# La bibliothèque standard de l'image n'est pas précompilée (__pycache__ vide) : chaque interpréteur
+# lancé (healthcheck Docker toutes les 5 s) recompilait ses imports, 140 à 340 ms de CPU à chaque fois
+# dans le quota de l'API. Compilée une fois ici, hors ligne.
+RUN python -m compileall -q -j 0 /usr/local/lib/python3.12
 
 COPY api/app/ /srv/app/
 RUN useradd --system --uid 10001 --no-create-home hk
