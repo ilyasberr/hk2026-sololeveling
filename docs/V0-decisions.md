@@ -32,9 +32,9 @@ Le chemin optimisé :
 
 ## 2. Nombre de processus
 
-**Décision : 2 workers Uvicorn** dans le conteneur `api` (limite 1,5 vCPU). Un seul processus Python plafonne à un cœur à cause du GIL, sans marge pour le p99 ni pour l'épreuve B.
+**Décision révisée avant V1 (voir partie 7) : 1 worker d'abord, 2 seulement si la mesure l'exige.** Un seul processus Python plafonne à un cœur à cause du GIL, ce qui laisse peu de marge pour le p99 et l'épreuve B. Le tableau ci-dessous décrit ce qu'il faudrait faire pour passer à 2 workers.
 
-Ce que ça impose dès V1 :
+Ce qu'imposerait le passage à 2 workers :
 
 | État partagé | Solution |
 | --- | --- |
@@ -44,7 +44,7 @@ Ce que ça impose dès V1 :
 | Tâches de fond (réplication, vérificateur, surveillance) | Un seul worker leader, élu par `pg_try_advisory_lock` sur une connexion dédiée |
 | Métriques Prometheus | Mode multiprocessus de `prometheus_client` (`PROMETHEUS_MULTIPROC_DIR`) |
 
-Repli si le mode multiprocessus coûte trop cher : 1 worker et chemin optimisé. À trancher à la mesure de V1.
+Le socle n'est pas prêt pour plusieurs processus : registre Prometheus d'un seul processus, `storage_watch` et `db_watch` lancés par chaque worker, pas de `--workers` dans le `CMD` du Dockerfile.
 
 ## 3. Schéma
 
@@ -106,8 +106,45 @@ Règles communes : aucune donnée reçue dans un message d'erreur ou un log ; re
 
 ## 6. Constats de V0
 
-- `verify-kit.py` échoue : `SHA256SUMS.txt` est absent de notre copie du kit. À signaler aux organisateurs.
+- `verify-kit.py` échoue : `SHA256SUMS.txt` est absent de notre copie du kit. Les organisateurs disent l'avoir mis dans `KIT/generator-dev/`, mais il n'y est pas chez nous, ni ailleurs sur le disque. Une fois récupéré, il va à la racine du kit (`Phase 1 HK_2026/SHA256SUMS.txt`), là où `verify-kit.py` le cherche.
 - **MinIO n'est plus distribué publiquement** : ni Docker Hub ni quay.io ne servent `minio/minio@sha256:a1ea29fa…`. Les 8 autres images ont été récupérées par empreinte. Le dossier d'images des organisateurs est indispensable.
 - `remettre.py` n'exclut pas `.claude/`, et le préflight signale `.claude/settings.local.json` (chemin personnel). Il faudra le sortir du dossier avant la remise.
 - Les venvs de développement vivent **hors** du dossier remis (`../.venv-api`, `../.venv-tools`) : le préflight refuse les liens de `.venv/`.
 - Le détecteur Grafana de secrets lit `events.content_masked` : il faut écrire `password=[SECRET:password]`, avec un crochet juste après `=`.
+
+## 7. Décisions validées avant V1
+
+*14 décembre 2026, après relecture de `PLAN.md`, `main.py` et `hklib.py`.*
+
+### 7.1 Critère de fin de V1 avec le corpus
+
+Les 8 lots de `sample-corpus` sont datés du 15 janvier 2026 (le lot 08, de 2036). Avec l'horloge réelle, le contrôle de fraîcheur (6) passe avant le rejeu (7). Résultat constaté hors ligne avec `hklib` :
+
+| Lot | Attendu par `manifest.json` | Obtenu avec l'horloge réelle |
+| --- | --- | --- |
+| 01, 02, 03, 05 | accepté | `422` (horloge) |
+| 06, rejeu | `409` | `422` (horloge) |
+| 04 | `403` | `403` (signature) |
+| 07 | `429` | `429` (PoW) |
+| 08 | `422` | `422` (horloge) |
+
+**Décision.** Aucun interrupteur ne désactive le contrôle d'horloge : le rendu lit exactement les noms de `.env.example`, et un mode de test ressemblerait à du code qui détecte le jury. V1 est fini quand :
+
+- les lots 04, 07 et 08 du corpus reçoivent `403`, `429` et `422` ;
+- chaque cas est prouvé avec des lots régénérés à l'heure courante (`--created-at now`) : lot valide `202`, rejeu du même lot `409`, horloge ±5 min `422`, autre clé `403`, lot modifié `422`, défauts cumulés tranchés par le premier contrôle raté ;
+- après chaque refus, `events` et `custody` n'ont pas bougé et `rejections` a une ligne de plus.
+
+### 7.2 Nombre de processus
+
+**Décision : 1 worker Uvicorn en V1**, avec le chemin optimisé (chaque événement canonisé une seule fois). On passe à 2 workers seulement si la mesure de charge l'exige (p99 > 50 ms ou CPU saturé). La partie 2 reste valable comme plan de passage.
+
+Pour ne pas fermer la porte, l'état partagé est déjà conçu pour plusieurs processus :
+
+- la tête de chaîne est prise sous `pg_advisory_xact_lock` ;
+- le rejeu est tranché par la contrainte `custody_batch_id_key`.
+
+Seule la fenêtre PoW reste en mémoire du processus.
+
+### 7.3 `pow_difficulty` dans la chaîne de garde
+
+**Décision : on prend la valeur annoncée** dans l'enveloppe. Elle sert dans `custody_hash` et dans `custody.pow_difficulty`. Le jury recalcule la chaîne depuis son propre corpus : il ne connaît que la valeur annoncée. La difficulté exigée par le serveur à cet instant est publiée par `hk_pow_difficulty`. La question est posée aux organisateurs.
