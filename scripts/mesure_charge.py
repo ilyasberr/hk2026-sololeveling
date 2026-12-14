@@ -144,6 +144,12 @@ def main() -> int:
     if busy:
         print(f"CPU de l'API (quota 150 %) : moyenne {sum(busy) / len(busy):.0f} %, max {max(busy):.0f} %"
               f" sur {len(busy)} échantillons de 0,5 s en charge")
+    batches = sum(r["batches_sent"] for r in reports)
+    if batches and len(samples) > 1:
+        used_ms = (samples[-1][1] - samples[0][1]) * 1000
+        span = samples[-1][0] - samples[0][0]
+        print(f"CPU de l'API par lot : {used_ms:.0f} ms sur {span:.1f} s pour {batches} lots"
+              f" = {used_ms / batches:.1f} ms/lot (brut : repos, sondes et /metrics compris)")
     logs = subprocess.run(["docker", "compose", "logs", "api", "--since", started_iso, "--no-log-prefix"],
                           cwd=TEAM, capture_output=True, text=True).stdout
     lock_lines = [line for line in logs.splitlines() if line.startswith("verrou_custody")]

@@ -87,15 +87,185 @@ warm-n1             cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066
 
 ## Partie 2 — Recevoir les lots sans se faire tromper
 
-- [ ] un lot valide du générateur est accepté (`202`)
-- [ ] chaque lot fautif de `sample-corpus` reçoit le code attendu
-- [ ] un lot qui cumule plusieurs défauts reçoit le code du premier contrôle raté
-- [ ] un lot signé correctement mais avec une autre clé est refusé en `403`
-- [ ] un rejeu est refusé en `409`, un lot décalé de 5 min en `422`
-- [ ] après chaque refus : aucune ligne dans `events` ni `custody`, aucun objet MinIO, une ligne dans `rejections`
-- [ ] au-delà de 20 000 événements/s, `hk_pow_difficulty` passe à 8 en moins de 2 s, puis revient à 6
-- [ ] les 6 métriques de la partie, `hk_rejections_total{cause}` et `hk_pow_window_events` bougent dans Grafana
+Toutes les preuves ci-dessous viennent de `scripts/v1_preuves.py`, lancé le 14/12/2026 de 20:04:33 à 20:05:55 UTC. Les sorties brutes sont dans le journal de V1, sous cette liste.
+
+- [x] un lot valide du générateur est accepté (`202`)
+  - `generate --count 25`, puis `POST /ingest/batch` : `HTTP 202`, avec `batch_id`, `event_count` 25, `merkle_root`, `previous_hash` et `current_hash`.
+  - `merkle_root` et `current_hash` sont identiques à `hklib` sur des lots de 1, 2, 3, 37 et 500 événements (`scripts/verifier_garde.py`) ; la chaîne relue en base n'a aucune rupture.
+- [x] chaque lot fautif de `sample-corpus` reçoit le code attendu
+  - Sur l'API, avec l'horloge réelle : 04 → `403 signature`, 07 → `429 pow`, 08 → `422 clock`.
+  - 06 (`409` attendu) reçoit d'abord `422 clock`. Ses fixtures sont datées du 15/01/2026, et le manifest pose la précondition « fixture time accepted ».
+  - À la date des fixtures (fonction pure `process_batch`, contrôles 1 à 6), 05 et 06 passent les contrôles 1 à 6 avec le même `batch_id`. Le `409` vient donc du contrôle 7, en base : il est démontré sur des lots régénérés (rejeu `409`, rejeu en majuscules `409`, course 1 × `202` / 19 × `409`).
+  - 01, 02, 03 et 05 sont des lots valides, refusés en direct par la seule horloge, comme prévu.
+- [x] un lot qui cumule plusieurs défauts reçoit le code du premier contrôle raté
+  - `v1_controles.py` : structure + PoW → `422 structure` ; PoW + hash → `429 pow` ; hash + autre clé → `422 hash` ; clé + horloge → `403 key` ; signature + horloge → `403 signature`.
+- [x] un lot signé correctement mais avec une autre clé est refusé en `403`
+  - `v1_controles.py`, cas « clé : lot signé par une autre clé » : `403 key`. Les tests unitaires couvrent aussi une clé mal formée et des octets qui ne sont pas une clé.
+- [x] un rejeu est refusé en `409`, un lot décalé de 5 min en `422`
+  - Rejeu `409 replay`, y compris avec le `batch_id` en majuscules. −5 min et +5 min : `422 clock`. Bornes testées : ±119,999 s acceptées, ±120 s refusées.
+  - Course de 20 copies simultanées : 1 × `202`, 19 × `409`, Δcustody = 1.
+- [x] après chaque refus : aucune ligne dans `events` ni `custody`, aucun objet MinIO, une ligne dans `rejections`
+  - `v1_controles.py` : pour chacun des 21 refus, Δevents = 0, Δcustody = 0, Δrejections = 1. Objets MinIO n1/n2/n3 : 0 avant, 0 après.
+  - La ligne de refus contient seulement la date, le `batch_id` (s'il a la forme d'un UUID), la cause, le code et l'expéditeur pseudonymisé (HMAC tronqué à 16 caractères), jamais le contenu.
+- [x] au-delà de 20 000 événements/s, `hk_pow_difficulty` passe à 8 en moins de 2 s, puis revient à 6
+  - Charge de 2 × 12 000 év/s, `/metrics` relu toutes les 0,25 s : la difficulté passe à 8 sur le relevé même où la fenêtre dépasse 20 000 (21 000), soit un écart de 0,00 s.
+  - Elle revient à 6 au relevé où la fenêtre repasse sous 20 000 (19 500), 0,26 s après le dernier relevé à 8. Fenêtre maximale : 29 000.
+- [x] les 6 métriques de la partie, `hk_rejections_total{cause}` et `hk_pow_window_events` bougent dans Grafana
+  - Vérifié par les requêtes, via la source de données Prometheus de Grafana, et non à l'œil. Sur 15 min, chacune augmente :
+    - `hk_logs_received_total`, `hk_logs_accepted_total` ;
+    - `hk_batches_total{accepted,rejected}`, `hk_ingestion_seconds` ;
+    - `hk_pow_validations_total{accepted,rejected}` ;
+    - `hk_pow_difficulty` (max 8) et `hk_pow_window_events` (max 31 500) ;
+    - `hk_rejections_total` pour les 7 causes.
 - [ ] tableaux de bord A, B et D : aucune case « pas de mesure » dans la lecture simple
+  - **Pas encore.** Les 18 cases ont été évaluées par leurs requêtes exactes ($__range = 15 min).
+  - **A « Erreurs du serveur (5xx) »** : « pas de mesure » tant qu'aucune erreur n'était survenue. Corrigé : les séries 500 et 503 de `/ingest/batch` sont créées à 0 au démarrage. La case vaut 0 depuis.
+  - **A « CPU utilisé » et B « Redémarrages de conteneurs »** : « pas de mesure ». L'image cAdvisor du kit (v0.49.1, API Docker 1.41) est refusée par Docker 29.1.3 de cette machine (« client version 1.41 is too old ») : elle ne voit aucun conteneur. Ce n'est pas lié au code de l'équipe ; question posée aux organisateurs (`docs/questions-organisateurs.md`, question 7).
+  - **D « Refus déclarés = refus enregistrés ? »** : « pas de mesure ». `postgres-exporter`, bridé à 0,05 vCPU par le compose du kit (87 % des périodes bridées), met 0,8 à 2,7 s à répondre, au-delà du délai de 2 s de Prometheus (question 8).
+    - Même mesurée, cette case comparerait un compteur de l'API remis à 0 à chaque redémarrage avec le total des refus en base depuis la création du volume (339). Elle ne vaut 0 que si l'API n'a pas redémarré depuis la création de la base. Point à trancher avant V4.
+  - **B « L'API reste debout »** valait 0 sur 15 min, à cause des reconstructions de l'API pendant la mesure ; la sonde est à 1 depuis.
+  - Toutes les autres cases ont une valeur.
+
+### Journal de V1, 14/12/2026 vers 20:05 UTC
+
+Sorties brutes de `../.venv-tools/bin/python scripts/v1_preuves.py`, sans retouche.
+
+**Lot valide du générateur :**
+
+```text
+$ hk2026_generator.py generate --count 25 --seed 1461735991 --output lot.json
+$ curl -sS -X POST localhost:19443/ingest/batch -H 'Content-Type: application/json' --data-binary @lot.json
+HTTP 202
+{"status":"accepted","batch_id":"6cf4eb7a-053f-42bb-adbc-5ae78de6fc5c","event_count":25,"merkle_root":"639c1a55f00e0224ee3d8e0382628e526e1220703ebd200399b631485ce309cf","previous_hash":"f33b62554714beca3acc16ebdfe1dee434f309186042474c9119533c80f7a019","current_hash":"99e0024745ff72ee552cd06af605d4b0ff1b3043eedc33c2a8d2d7c14a7a740d"}
+```
+
+**`sample-corpus` sur l'API, avec l'horloge réelle :**
+
+```text
+01-normal-batch.json               attendu accepted                 obtenu 422 clock
+02-mixed-security-batch.json       attendu accepted_and_classified  obtenu 422 clock
+03-secret-leak-batch.json          attendu accepted_after_redaction obtenu 422 clock
+04-invalid-signature-batch.json    attendu 403                      obtenu 403 signature
+05-replay-first.json               attendu accepted_once            obtenu 422 clock
+06-replay-copy.json                attendu 409                      obtenu 422 clock
+07-insufficient-pow-batch.json     attendu 429                      obtenu 429 pow
+08-clock-skew-future.json          attendu 422                      obtenu 422 clock
+```
+
+**`sample-corpus` à la date des fixtures, par la fonction pure `process_batch` (contrôles 1 à 6) :**
+
+```text
+01-normal-batch.json               contrôles 1 à 6 passés   batch_id 9f053821-8646-48ad-8f52-e577e2cbb9ab
+02-mixed-security-batch.json       contrôles 1 à 6 passés   batch_id 52c78044-3381-4e4e-8250-d7961b6cd99f
+03-secret-leak-batch.json          contrôles 1 à 6 passés   batch_id 5f514dc6-ef82-4b06-9178-16ad98f24fa2
+04-invalid-signature-batch.json    403 signature            batch_id 11111111-1111-4111-8111-111111111111
+05-replay-first.json               contrôles 1 à 6 passés   batch_id a3413a6e-46f7-41bf-b6fa-2ae1acc7c550
+06-replay-copy.json                contrôles 1 à 6 passés   batch_id a3413a6e-46f7-41bf-b6fa-2ae1acc7c550
+07-insufficient-pow-batch.json     429 pow                  batch_id f1e38323-d7b3-4c0e-8f88-b6eb9a4e3344
+08-clock-skew-future.json          contrôles 1 à 6 passés   batch_id f9770de7-a2f9-483d-a16a-9fd2708bdb46
+05 et 06 portent le même batch_id : 06 est refusé en 409 par la contrainte UNIQUE de custody (contrôle 7, en base), démontré en 3 avec des lots régénérés.
+```
+
+**`scripts/v1_controles.py --etape 7` :**
+
+```text
+cas                                        attendu          obtenu            Δev Δcus Δrej  verdict
+structure : champ signature absent         422 structure    422 structure       0    0    1  OK
+structure : 0 événement                    422 structure    422 structure       0    0    1  OK
+structure : status en texte                422 structure    422 structure       0    0    1  OK
+structure : corps non JSON                 422 structure    422 structure       0    0    1  OK
+structure : NaN                            422 structure    422 structure       0    0    1  OK
+cumul structure + PoW -> structure         422 structure    422 structure       0    0    1  OK
+PoW : nonce invalide                       429 pow          429 pow             0    0    1  OK
+cumul PoW + hash -> PoW                    429 pow          429 pow             0    0    1  OK
+corpus 07 : PoW insuffisant                429 pow          429 pow             0    0    1  OK
+hash : lot modifié en route                422 hash         422 hash            0    0    1  OK
+cumul hash + autre clé -> hash             422 hash         422 hash            0    0    1  OK
+clé : lot signé par une autre clé          403 key          403 key             0    0    1  OK
+cumul clé + horloge -> clé                 403 key          403 key             0    0    1  OK
+signature : signature d'un autre lot       403 signature    403 signature       0    0    1  OK
+cumul signature + horloge -> signature     403 signature    403 signature       0    0    1  OK
+corpus 04 : signature invalide             403 signature    403 signature       0    0    1  OK
+horloge : -5 min                           422 clock        422 clock           0    0    1  OK
+horloge : +5 min                           422 clock        422 clock           0    0    1  OK
+corpus 08 : horloge +10 ans                422 clock        422 clock           0    0    1  OK
+lot valide (accepté une fois les 7 contrôles codés) 202              202                 0    1    0  OK
+rejeu du lot valide                        409 replay       409 replay          0    0    1  OK
+rejeu, batch_id en majuscules              409 replay       409 replay          0    0    1  OK
+
+course : 20 copies simultanées du même lot -> 1 x 202, 19 x 409, Δcustody=1, Δrejections=19  OK
+
+objets MinIO avant : n1=0 n2=0 n3=0
+objets MinIO après : n1=0 n2=0 n3=0
+
+TOUT EST CONFORME
+```
+
+**Difficulté sous charge (2 × 12 000 év/s, 10 s) :**
+
+```text
+générateur : 2 x 12000 év/s visés, 10.0 s, difficulté 8, taskset -c 3
+  instance 0 : 11988 év/s atteints, 240 lots, codes {'202': 240}, latence client p50=31 p95=188 p99=538 ms
+  instance 1 : 11978 év/s atteints, 240 lots, codes {'202': 240}, latence client p50=31 p95=187 p99=537 ms
+  total atteint : 23967 év/s ; codes {'202': 480}
+serveur hk_ingestion_seconds : 480 lots, p50≈24 ms, p99≈102 ms
+CPU de l'API (quota 150 %) : moyenne 63 %, max 95 % sur 26 échantillons de 0,5 s en charge
+CPU de l'API par lot : 8576 ms sur 26.5 s pour 480 lots = 17.9 ms/lot (brut : repos, sondes et /metrics compris)
+
+127 relevés. Fenêtre maximale : 29000 événements.
+fenêtre > 20 000 pour la première fois à t=18.07 s ; difficulté 8 à t=18.07 s (écart 0.00 s)
+dernier relevé à 8 : t=27.13 s ; retour à 6 : t=27.39 s
+extrait (t, fenêtre, difficulté) autour des transitions :
+  t= 17.48 s  fenêtre=   2000  difficulté=6
+  t= 17.75 s  fenêtre=   9000  difficulté=6
+  t= 18.07 s  fenêtre=  21000  difficulté=8
+  t= 18.37 s  fenêtre=  28000  difficulté=8
+  t= 18.64 s  fenêtre=  29000  difficulté=8
+  t= 26.61 s  fenêtre=  24500  difficulté=8
+  t= 26.87 s  fenêtre=  24500  difficulté=8
+  t= 27.13 s  fenêtre=  24000  difficulté=8
+  t= 27.39 s  fenêtre=  19500  difficulté=6
+  t= 27.66 s  fenêtre=  15500  difficulté=6
+  t= 27.92 s  fenêtre=  10000  difficulté=6
+```
+
+**Métriques de la partie, sur 15 min :**
+
+```text
+sum(increase(hk_logs_received_total[15m]))                     1.745e+06
+sum(increase(hk_logs_accepted_total[15m]))                     1.741e+06
+sum by (result) (increase(hk_batches_total[15m]))              result=accepted3501 ; result=rejected88.2
+sum(increase(hk_ingestion_seconds_count[15m]))                 3501
+sum by (result) (increase(hk_pow_validations_total[15m]))      result=accepted3570 ; result=rejected7.016
+max_over_time(hk_pow_difficulty[15m])                          8
+sum by (cause) (increase(hk_rejections_total[15m]))            cause=structure12.03 ; cause=pow7.016 ; cause=hash4.009 ; cause=key4.009 ; cause=signature7.016 ; cause=clock12.03 ; cause=replay42.09
+max_over_time(hk_pow_window_events[15m])                       3.15e+04
+```
+
+**Cases « lecture simple » A, B et D**, mêmes requêtes que Grafana. Ce relevé précède la correction des séries 5xx :
+
+```text
+A  Événements reçus par seconde                   0
+A  Événements enregistrés par seconde             0
+A  Temps d'enregistrement (99 %)                  0.1017
+A  Événements reçus mais non enregistrés          1160
+A  Erreurs du serveur (5xx)                       pas de mesure
+A  CPU utilisé (sur 4 vCPU)                       pas de mesure
+B  L'API reste debout                             service=api=0
+B  Bons événements encore enregistrés (/s)        0
+B  Lots refusés faute de calcul anti-abus         7.016
+B  Temps d'enregistrement des bons lots (99 %)    0.1017
+B  Difficulté exigée (bits)                       =6
+B  Redémarrages de conteneurs                     pas de mesure
+D  Lots modifiés refusés                          4.009
+D  Fausses signatures ou clés refusées            11.02
+D  Rejeux refusés                                 42.09
+D  Horloges décalées refusées                     12.03
+D  Maillons sans signature valide (base)          server=hot:5432=0
+D  Refus déclarés = refus enregistrés ?           pas de mesure
+```
+
+Tests : `../.venv-api/bin/python -m pytest api/tests -q` : `157 passed`. Ils comprennent les octets identiques à `hklib` (corpus, cas piégés, 2000 valeurs aléatoires) et la racine Merkle identique à `hklib` pour 1 à 500 feuilles. Mesures de charge et de CPU par lot : `docs/V1-mesures.md`.
 
 ## Partie 3 — Nettoyer, ranger, prouver
 

@@ -112,3 +112,120 @@ Aucune dépendance nouvelle dans ces propositions.
 - Sans 5 ou 6, un seul processus reste saturé à 30 lots/s, d'autant que V2 ajoute environ 10 ms par lot.
 - 5 coûte moins cher que 6 : il ne touche ni aux métriques ni aux tâches de fond.
 - 4 n'apporte rien.
+
+## Gains 1, 2 et 3 appliqués, et coût hors contrôles (14/12/2026)
+
+### Ce qui a changé
+
+- **Contrôles (`api/app/ingest.py`)**
+  - Canonisation : un encodeur C construit une seule fois, avec repli sur `hklib`.
+  - Structure : tests de type en ligne.
+  - Racine Merkle calculée sur place.
+- **Fonction pure `process_batch(raw, window_events_before, trusted_fingerprint, now=None) -> Outcome`**
+  - Elle fait les contrôles 1 à 6 et la racine Merkle.
+  - Sans état global, sans métrique, sans base ; son résultat passe par `pickle` (testé).
+  - Elle reçoit le nombre d'événements déjà dans la fenêtre et calcule la difficulté exigée, lot courant compris. Elle ne reçoit pas la difficulté elle-même : la taille du lot n'est connue qu'après le décodage.
+  - `Ingestor.handle` garde l'état : fenêtre, métriques, refus, contrôle 7 en base.
+  - Le point 5 (pool de processus) n'est pas fait.
+  - Pour le point 5 : aujourd'hui, `handle` lit la fenêtre, appelle `process_batch` puis ajoute le lot, sans `await` entre les deux. Le compte est donc exact. Avec un pool de processus, les lots en cours de calcul ne se verraient pas entre eux. Il faudra ajouter le lot à la fenêtre avant l'envoi, à partir d'un compte d'événements fait dans la boucle.
+- **Octets identiques à `hklib` : tests gardés et étendus**
+  - Tout le corpus, événement par événement et en tableau.
+  - Cas piégés : ` `, `-0.0`, `1e300`, émoji, entiers 64 bits, chaîne vide, 4096 caractères.
+  - 2000 valeurs aléatoires.
+  - NaN refusé.
+  - Racine Merkle comparée à `hklib.merkle_root` pour 1 à 69, 127 à 129, 255 à 257 et 500 feuilles.
+  - Au total, 157 tests passent.
+- **Coûts hors contrôles (`api/app/main.py`, `docker-compose.yml`, `api/Dockerfile`)**
+  - Healthcheck Docker sans `urllib`.
+  - Bibliothèque standard précompilée.
+  - Middleware ASGI pur.
+  - `/health` lit l'état MinIO mesuré en tâche de fond, s'il a moins de 5 s.
+  - Séries `*_created` retirées.
+
+  Le détail est donné plus bas.
+
+### Les ~15 ms hors contrôles : d'où ils venaient
+
+Mesures sur la version d'avant :
+
+| Source | Mesure | Coût |
+| --- | --- | --- |
+| **Healthcheck Docker** : `python -c "import urllib.request…"` toutes les 5 s, dans le cgroup de l'API | `getrusage` dans le processus : 340 ms de CPU par exécution, dont 290 ms pour importer `urllib`. La bibliothèque standard de l'image n'est pas précompilée (`__pycache__` vide) | **68 ms/s**, en permanence |
+| `/health` (sonde blackbox toutes les 2 s) : 3 appels MinIO en threads à chaque appel | 7,0 ms de CPU par appel (cgroup, 100 appels) | 3,5 ms/s |
+| `/metrics` (Prometheus toutes les 2 s) | 4,6 ms par appel, 187 séries | 2,3 ms/s |
+| CPU de l'API au repos, total | cgroup sur 20 s | **106 ms/s** |
+| Middleware `@app.middleware("http")` (BaseHTTPMiddleware + flux anyio) | profil sous charge | ~2 ms par lot |
+| Boucle asyncio, h11, uvicorn | profil | ~3,3 ms par lot |
+| psycopg (mogrify et envoi de la transaction) | profil | ~1 ms par lot |
+| prometheus_client (compteurs à chaque lot) | profil | ~0,7 ms par lot |
+
+À 30 lots/s, le fond de 106 ms/s représente à lui seul environ 3,5 ms par lot. Ce fond est surtout le healthcheck. Il ne figurait pas dans le profil, parce qu'il tourne dans un autre processus du même cgroup.
+
+### Gains faciles appliqués
+
+| Changement | Avant | Après |
+| --- | --- | --- |
+| Healthcheck : socket brut et `GET /health`, au lieu d'`urllib`. Même condition, réponse 200 | 340 ms par exécution | 146 ms |
+| Bibliothèque standard précompilée dans l'image (`compileall`, hors ligne) | 146 ms | **65 ms** |
+| `/health` lit l'état MinIO mesuré par `storage_watch`, désormais toutes les 2 s. Au-delà de 5 s, mesure directe | 7,0 ms par appel | 2,9 ms |
+| `disable_created_metrics()` : aucun tableau de bord ne lit `*_created` | 4,6 ms par appel de `/metrics` | 3,0 ms |
+| Middleware ASGI pur, à la place de `@app.middleware("http")`. Mêmes métriques, `route`, `method` et `code` inchangés | ~2 ms par lot (profil) | voir ci-dessous |
+| **CPU de l'API au repos** | **106 ms/s** | **40 ms/s** |
+
+### Contrôles seuls, hors ligne
+
+Lot de 500 événements, médiane de 300, mesures alternées, un seul cœur (`taskset -c 2`) :
+
+| Étape | Avant | Après | Gain |
+| --- | --- | --- | --- |
+| `json.loads` (même code : témoin du bruit de mesure) | 1,91 ms | 1,91 ms | 0 % |
+| 1 structure | 1,81 | 1,40 | −23 % |
+| 3 canonisation + SHA-256 du payload | 4,69 | 3,29 | −30 % |
+| 5 signature (clé rechargée à chaque lot, ~0,04 ms) | 0,50 | 0,54 | +9 % |
+| Racine Merkle (feuilles données) | 0,48 | 0,46 | −3 % |
+| **Lot complet, contrôles 1 à 6 + Merkle** | **10,74** | **8,92** | **−17 %** |
+
+Le gain 3 (Merkle) est nul en pratique. Il est gardé parce qu'il réutilise les feuilles et qu'il est testé contre `hklib`.
+
+### Sous charge, mêmes conditions, avant et après
+
+Conditions :
+
+- les deux versions sont mesurées le même jour, avec le même script ;
+- `--instances 2 --duration 10 --cpus 3 --difficulty 8` ;
+- de nouvelles graines à chaque passage ;
+- la version « avant » est le commit `2be5af9`, reconstruit pour l'occasion.
+
+La ligne « CPU par lot » est le delta `usage_usec` du cgroup sur tout le passage, divisé par le nombre de lots. C'est un chiffre brut : il compte le repos, les sondes et `/metrics`.
+
+| Version | Débit visé | Atteint | Codes | Serveur p50 / p99 | Client p99 | CPU moyen (1 cœur = 100 %) | **CPU par lot** |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| avant | 2 × 12 000 | 24 014 év/s | 480 × 202 | 22 / 248 ms | 671 à 688 ms | 87 %, max 145 % | **24,0 ms** |
+| avant | 2 × 12 000 | 24 005 | 480 × 202 | 35 / 260 | 756 à 760 | 85 %, max 137 % | **24,4** |
+| avant | 2 × 7 500 | 15 045 | 300 × 202 | 19 / 100 | 138 à 150 | 65 % | **28,4** |
+| après | 2 × 12 000 | 24 050 | 480 × 202 | 21 / 49 | 74 à 141 | 60 %, max 88 % | **15,9** |
+| après | 2 × 12 000 | 24 054 | 480 × 202 | 17 / 76 | 168 à 179 | 64 %, max 94 % | **16,2** |
+| après | 2 × 7 500 | 15 072 | 300 × 202 | 17 / 50 | 57 à 80 | 48 % | **18,8** |
+
+À 7 500, le CPU par lot est plus élevé, parce que le fond fixe se répartit sur moins de lots.
+
+Un passage « après » exploratoire, lancé juste après la reconstruction de l'image, a donné un serveur p99 de 460 ms. Il n'est pas compté dans le tableau.
+
+Lecture :
+
+- **Coût par lot : 24 → 16 ms, soit −34 %, à débit égal.**
+  - Environ 1,8 ms vient des contrôles (mesure hors ligne).
+  - Environ 3,7 ms vient du fond retiré : (106 − 40) ms/s × ~27 s / 480 lots.
+  - Le reste, environ 2,5 ms, est déduit par différence : c'est surtout le middleware.
+- **Budget de 1,5 vCPU**
+  - Le budget est de 1 500 ms de CPU par seconde. À 16 ms par lot, cela donnerait en théorie ~94 lots/s.
+  - Avec un seul processus, le plafond est un cœur : ~62 lots/s, soit ~31 000 év/s, avant le coût de V2.
+  - À 2 × 12 000, l'API utilise en moyenne 0,6 cœur sur 1,5.
+- **Latence** : le p99 serveur passe de 250 ms à 50–76 ms, parce que la boucle n'est plus saturée par moments. Le max de CPU dépassait 100 % avant : c'était le healthcheck, un second processus.
+- **Écart avec les mesures précédentes**
+  - Les « 38 à 41 ms par lot » de la partie « profil » venaient d'un autre calcul : le CPU en charge pendant un passage plus lent (14 000 év/s), avec chronométrage par étape, donc un fond réparti sur moins de lots.
+  - Le passage C n'avait atteint que 19 984 év/s ; l'ancienne version, remesurée aujourd'hui, atteint 24 000 év/s. La cause de l'écart n'est pas établie : la charge de la machine n'était sans doute pas la même.
+  - Seule la comparaison de ce tableau est faite à conditions identiques.
+- **Intégrité après les changements**
+  - `scripts/v1_controles.py --etape 7` : 22 cas et la course passent (1 × 202, 19 × 409), sans aucun objet MinIO.
+  - `scripts/verifier_garde.py` : 8 lots, `merkle_root` et `current_hash` identiques à `hklib`. Chaîne de 2 864 maillons, 0 rupture.
