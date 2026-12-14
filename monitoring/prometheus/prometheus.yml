@@ -41,6 +41,10 @@ scrape_configs:
   # la base, lue directement (vérité terrain indépendante des compteurs de l'API)
   - job_name: postgres
     scrape_interval: 5s
+    # Équipe : délai porté de 2 s (hérité du global) à 4 s, toujours inférieur à l'intervalle.
+    # Bridé à 0,05 vCPU par le compose, l'exportateur répond en 0,8 à 2,7 s : avec 2 s, la cible
+    # tombait souvent « down » et la case D « Refus déclarés = refus enregistrés ? » restait vide.
+    scrape_timeout: 4s
     static_configs:
       - targets: ["postgres-exporter:9187"]
 
