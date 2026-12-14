@@ -125,3 +125,61 @@ def test_fenetre_pow_seuil_et_retour():
     assert window.current(now=100.5) == (20_500, 8)          # au-delà : 8 bits
     assert window.current(now=101.2) == (500, 6)             # le premier lot est sorti
     assert window.current(now=101.6) == (0, 6)               # retour à 6 sans nouveau lot
+
+
+# --- contrôle 2 : preuve de travail ----------------------------------------------------
+
+class _Counter:
+    def labels(self, **_):
+        return self
+
+    def inc(self, *_):
+        pass
+
+    def set(self, *_):
+        pass
+
+
+class _Metrics:
+    def __getattr__(self, _name):
+        return _Counter()
+
+
+class _Settings:
+    hmac_key = "test"
+    generator_key_fingerprint = "d1c90cffe462bc92086e78e181b40a7f3b83435ce1d95ac2df8ce6ba4149adba"
+
+
+def _ingestor():
+    return ingest.Ingestor(_Settings(), _Metrics())
+
+
+def test_pow_valide_a_6_bits(batch):
+    _ingestor().check_pow(batch)                     # lot du corpus : 6 bits atteints
+
+
+def test_pow_nonce_faux_refuse_en_429(batch):
+    from app import hklib
+    while hklib.pow_ok(batch["pow_challenge"], batch["payload_hash"], batch["pow_nonce"], 6):
+        batch["pow_nonce"] += 1
+    with pytest.raises(Rejected) as info:
+        _ingestor().check_pow(batch)
+    assert (info.value.code, info.value.cause) == (429, "pow")
+
+
+def test_pow_exige_8_bits_au_dela_du_seuil(batch):
+    from app import hklib
+    bits = lambda n: hklib.leading_zero_bits(hklib.pow_digest(batch["pow_challenge"], batch["payload_hash"], n))
+    batch["pow_nonce"] = next(n for n in range(10**7) if bits(n) in (6, 7))   # suffit à 6, pas à 8
+    ingestor = _ingestor()
+    ingestor.window.add(20_000)
+    ingestor.check_pow(batch)                        # 20 000 dans la fenêtre : 6 bits
+    ingestor.window.add(1)
+    with pytest.raises(Rejected) as info:            # 20 001 : 8 bits exigés
+        ingestor.check_pow(batch)
+    assert info.value.code == 429
+
+
+def test_pow_ignore_la_difficulte_annoncee(batch):
+    batch["pow_difficulty"] = 8                      # annoncer 8 ne dispense de rien, ni n'exige plus
+    _ingestor().check_pow(batch)

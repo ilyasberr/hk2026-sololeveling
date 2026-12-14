@@ -254,6 +254,19 @@ class Ingestor:
         self.publish_window()
         try:
             check_structure(body, raw)                                   # 1
+            self.check_pow(body)                                         # 2
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôles 2 à 7 en cours de développement (V1)"}
+        return 501, {"status": "pending", "detail": "contrôles 3 à 7 en cours de développement (V1)"}
+
+    def check_pow(self, body: dict) -> None:
+        """Contrôle 2 : PoW sur le payload_hash ANNONCÉ, à la difficulté exigée par le serveur.
+
+        La fenêtre compte déjà le lot courant (ajouté à la réception). `pow_difficulty`
+        annoncé par le client n'entre pas dans la décision.
+        """
+        _, required = self.window.current()
+        ok = hklib.pow_ok(body["pow_challenge"], body["payload_hash"], body["pow_nonce"], required)
+        self.metrics.pow_validations.labels(result="accepted" if ok else "rejected").inc()
+        if not ok:
+            raise Rejected(429, "pow")
