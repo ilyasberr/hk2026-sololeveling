@@ -229,3 +229,22 @@ Lecture :
 - **Intégrité après les changements**
   - `scripts/v1_controles.py --etape 7` : 22 cas et la course passent (1 × 202, 19 × 409), sans aucun objet MinIO.
   - `scripts/verifier_garde.py` : 8 lots, `merkle_root` et `current_hash` identiques à `hklib`. Chaîne de 2 864 maillons, 0 rupture.
+
+## Pic non expliqué et suivi pour V2
+
+Le 14/12/2026 vers 20:20 UTC, pendant la vérification de la cible `postgres`, un passage à 2 × 12 000 év/s (graines 9501 et 9502) a donné un serveur p50 ≈ 326 ms et p99 ≈ 2 378 ms. Les deux passages suivants, dans les mêmes conditions, donnent 69 et 140 ms. Le bridage CPU n'était pas relevé à ce moment-là : la cause n'est pas établie.
+
+Depuis, chaque passage de `scripts/mesure_charge.py` ajoute une ligne à `docs/mesures/charge.jsonl`. Chaque ligne contient :
+
+- l'étiquette (`--label`), le commit et les graines ;
+- le débit atteint et les codes ;
+- les p50 et p99 du serveur, et le p99 client de chaque instance ;
+- le CPU par lot ;
+- le bridage `cpu.stat` de l'API et de `hot` ;
+- le CPU de la machine et la charge.
+
+Le script affiche aussi les tranches de 0,5 s les plus bridées. Si le pic revient pendant V2, ces relevés diront s'il vient :
+
+- du quota de l'API ;
+- du quota de la base ;
+- d'une contention de la machine.
