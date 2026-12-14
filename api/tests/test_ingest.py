@@ -183,3 +183,37 @@ def test_pow_exige_8_bits_au_dela_du_seuil(batch):
 def test_pow_ignore_la_difficulte_annoncee(batch):
     batch["pow_difficulty"] = 8                      # annoncer 8 ne dispense de rien, ni n'exige plus
     _ingestor().check_pow(batch)
+
+
+# --- contrôle 3 : hash ---------------------------------------------------------------------
+
+def test_hash_du_corpus_conforme_et_octets_identiques_a_hklib(batch):
+    from app import hklib
+    canon, payload = ingest.check_payload_hash(batch)
+    assert payload == hklib.canonical_json(batch["logs"])
+    assert [hashlib_sha(c) for c in canon] == [leaf.hex() for leaf in hklib.merkle_leaves(batch["logs"])]
+
+
+def hashlib_sha(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("mutate", [
+    pytest.param(lambda b: b["logs"][0].update(status=599), id="valeur modifiée"),
+    pytest.param(lambda b: b["logs"].reverse(), id="ordre des événements inversé"),
+    pytest.param(lambda b: b["logs"].pop(), id="événement retiré"),
+    pytest.param(lambda b: b["logs"][0].update(free_text=b["logs"][0]["free_text"] + " "), id="espace ajouté"),
+])
+def test_contenu_modifie_refuse_en_422(batch, mutate):
+    mutate(batch)
+    with pytest.raises(Rejected) as info:
+        ingest.check_payload_hash(batch)
+    assert (info.value.code, info.value.cause) == (422, "hash")
+
+
+def test_accents_non_echappes_comme_le_generateur(batch):
+    from app import hklib
+    batch["logs"][0]["free_text"] = "Échec d’authentification"
+    batch["payload_hash"] = hklib.payload_hash(batch["logs"])
+    ingest.check_payload_hash(batch)

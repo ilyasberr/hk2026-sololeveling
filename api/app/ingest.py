@@ -13,6 +13,7 @@ Règles tenues ici :
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -147,6 +148,22 @@ def check_structure(body: Any, raw: bytes) -> datetime:
     return created_at
 
 
+# --- contrôle 3 : hash du contenu --------------------------------------------------
+
+def check_payload_hash(body: dict) -> tuple[list[bytes], bytes]:
+    """Contrôle 3 : SHA-256 du tableau `logs` canonique = `payload_hash` annoncé.
+
+    Chaque événement est canonisé UNE fois. `canonical_json(logs)` vaut exactement
+    `"[" + ",".join(canonical_json(e)) + "]"` (séparateurs sans espace) : les mêmes octets
+    servent ensuite à la signature (contrôle 5) et aux feuilles Merkle.
+    """
+    canon = [hklib.canonical_json(event) for event in body["logs"]]
+    payload = b"[" + b",".join(canon) + b"]"
+    if hashlib.sha256(payload).hexdigest() != body["payload_hash"]:
+        raise Rejected(422, "hash")
+    return canon, payload
+
+
 # --- fenêtre glissante de la preuve de travail -------------------------------------
 
 class PowWindow:
@@ -255,9 +272,10 @@ class Ingestor:
         try:
             check_structure(body, raw)                                   # 1
             self.check_pow(body)                                         # 2
+            canon, payload = check_payload_hash(body)                    # 3
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôles 3 à 7 en cours de développement (V1)"}
+        return 501, {"status": "pending", "detail": "contrôles 4 à 7 en cours de développement (V1)"}
 
     def check_pow(self, body: dict) -> None:
         """Contrôle 2 : PoW sur le payload_hash ANNONCÉ, à la difficulté exigée par le serveur.
