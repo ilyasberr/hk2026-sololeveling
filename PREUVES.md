@@ -17,6 +17,74 @@ Cochez un point (`- [x]`) seulement quand vous l'avez **constaté**, et écrivez
   - `hk2026_generator.py generate --count 25` puis `POST /ingest/batch` : `HTTP 501`, `non codé (partie 2 de SUJET.md)`. État attendu en V0.
 - [ ] chaque membre de l'équipe sait réinitialiser la plateforme
 
+### Journal de V0, 14/12/2026 vers 17:40 UTC
+
+Sorties brutes, sans retouche. Réserve : les trois MinIO tournent sur l'image de dev `cgr.dev/chainguard/minio` (fixée par empreinte dans le `.env` local), car l'image du kit n'est plus téléchargeable. À refaire avec le dossier d'images des organisateurs.
+
+**Lot valide du générateur, puis envoi sur `POST /ingest/batch`** (`501` attendu en V0) :
+
+```text
+$ python "../Phase 1 HK_2026/KIT/generator-dev/hk2026_generator.py" generate --count 25 --output lot.json
+Lot écrit: lot.json (25 événements)
+$ python "../Phase 1 HK_2026/KIT/generator-dev/hk2026_generator.py" verify --file lot.json
+VALID: hash, signature P-256 et PoW conformes
+```
+
+```text
+$ curl -sS -i -X POST http://localhost:19443/ingest/batch -H "Content-Type: application/json" --data-binary @lot.json
+HTTP/1.1 501 Not Implemented
+date: Mon, 14 Dec 2026 17:40:11 GMT
+server: uvicorn
+content-length: 45
+content-type: application/json
+
+{"detail":"non codé (partie 2 de SUJET.md)"}
+```
+
+**Tests `hklib`** (lancés avec `../.venv-api/bin/python`, mêmes versions de bibliothèques que l'image de l'API) :
+
+```text
+$ python -m pytest api/tests -v
+api/tests/test_hklib.py::test_canonicalization PASSED                    [ 20%]
+api/tests/test_hklib.py::test_pow PASSED                                 [ 40%]
+api/tests/test_hklib.py::test_merkle PASSED                              [ 60%]
+api/tests/test_hklib.py::test_custody PASSED                             [ 80%]
+api/tests/test_hklib.py::test_ecdsa PASSED                               [100%]
+============================== 5 passed in 0.13s ===============================
+```
+
+**`/health`** :
+
+```text
+$ curl -sS -i http://localhost:19443/health
+HTTP/1.1 200 OK
+date: Mon, 14 Dec 2026 17:40:16 GMT
+server: uvicorn
+content-length: 256
+content-type: application/json
+
+{"status":"healthy","timestamp":"2026-12-14T17:40:17.037909Z","dependencies":{"hot":{"status":"healthy","latency_ms":0.92},"n1":{"status":"healthy","latency_ms":3.07},"n2":{"status":"healthy","latency_ms":2.97},"n3":{"status":"healthy","latency_ms":3.36}}}
+```
+
+**`docker compose ps`** (12 services ; `storage-init` sort en `0` après avoir créé les buckets, c'est son rôle) :
+
+```text
+$ docker compose ps -a --format "table {{.Service}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
+SERVICE             IMAGE                                                                                              STATUS                         PORTS
+api                 hk2026-sololeveling/api:local                                                                      Up About an hour (healthy)     0.0.0.0:19443->8080/tcp, [::]:19443->8080/tcp
+blackbox            hk2026/blackbox-exporter:v0.25.0                                                                   Up About an hour               9115/tcp
+cadvisor            hk2026/cadvisor:v0.49.1                                                                            Up About an hour (healthy)     8080/tcp
+cold-n2             cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990   Up About an hour               
+cold-n3             cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990   Up About an hour               
+grafana             hk2026/grafana:12.1.0                                                                              Up About an hour               0.0.0.0:19300->3000/tcp, [::]:19300->3000/tcp
+hot                 hk2026/timescaledb:2.18.2-pg16                                                                     Up About an hour (healthy)     5432/tcp
+node-exporter       hk2026/node-exporter:v1.8.2                                                                        Up About an hour               9100/tcp
+postgres-exporter   hk2026/postgres-exporter:v0.15.0                                                                   Up About an hour               9187/tcp
+prometheus          hk2026/prometheus:v3.5.0                                                                           Up About an hour               9090/tcp
+storage-init        hk2026-sololeveling/api:local                                                                      Exited (0) About an hour ago   
+warm-n1             cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990   Up About an hour
+```
+
 ## Partie 2 — Recevoir les lots sans se faire tromper
 
 - [ ] un lot valide du générateur est accepté (`202`)
