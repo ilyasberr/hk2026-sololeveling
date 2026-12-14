@@ -144,6 +144,7 @@ def build_cases() -> list[tuple[str, int, int, str | None, object]]:
         ("corpus 08 : horloge +10 ans", 6, 422, "clock", corpus("08-clock-skew-future.json")),
         ("lot valide (accepté une fois les 7 contrôles codés)", 7, 202, None, valid),
         ("rejeu du lot valide", 7, 409, "replay", valid),
+        ("rejeu, batch_id en majuscules", 7, 409, "replay", {**valid, "batch_id": valid["batch_id"].upper()}),
     ]
 
 

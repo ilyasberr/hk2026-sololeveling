@@ -70,23 +70,24 @@ def main() -> int:
         print(f"{name:36} {code:>4}  {'identique' if ok_root else 'DIFFÉRENT':11}  {'identique' if ok_cur else 'DIFFÉRENT'}"
               f"   {body['current_hash'][:16]}…")
 
-    rows = psql("SELECT seq, batch_id, payload_hash, merkle_root, created_at, source_module, pow_nonce,"
-                " pow_difficulty, previous_hash, current_hash FROM custody ORDER BY seq").splitlines()
-    previous, broken = hklib.GENESIS_HASH, 0
-    stored_ids = {}
+    # batch_id_received (migration 004) : chaîne exacte reçue ; absente des maillons antérieurs à 004.
+    rows = psql("SELECT seq, coalesce(batch_id_received, batch_id::text), payload_hash, merkle_root, created_at,"
+                " source_module, pow_nonce, pow_difficulty, previous_hash, current_hash,"
+                " (batch_id_received IS NOT NULL)::int FROM custody ORDER BY seq").splitlines()
+    previous, broken, exact = hklib.GENESIS_HASH, 0, 0
     for line in rows:
-        seq, batch_id, payload, root, created, module, nonce, difficulty, prev, current = line.split("|")
-        stored_ids[seq] = batch_id
-        # custody.batch_id est un uuid : PostgreSQL le rend en minuscules. Le hash porte sur la
-        # chaîne REÇUE ; pour le lot envoyé en majuscules, on la reprend telle quelle.
-        candidates = {batch_id, batch_id.upper()}
+        seq, batch_id, payload, root, created, module, nonce, difficulty, prev, current, received = line.split("|")
+        exact += int(received)
+        # Avant 004, seule la forme uuid (minuscules) était gardée : on essaie aussi les majuscules.
+        candidates = {batch_id} if received == "1" else {batch_id, batch_id.upper()}
         if prev != previous or not any(
                 hklib.custody_hash(prev, b, payload, root, created, module, int(nonce), int(difficulty)) == current
                 for b in candidates):
             broken += 1
         previous = current
     distinct = len({line.split("|")[8] for line in rows}) == len(rows)
-    print(f"\nchaîne relue en base : {len(rows)} maillons, {broken} rupture(s), previous_hash tous distincts : {distinct}")
+    print(f"\nchaîne relue en base : {len(rows)} maillons ({exact} avec le batch_id exact reçu), {broken} rupture(s),"
+          f" previous_hash tous distincts : {distinct}")
     failures += broken + (not distinct)
     print("TOUT EST CONFORME" if not failures else f"{failures} écart(s)")
     return 1 if failures else 0
