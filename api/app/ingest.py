@@ -255,6 +255,7 @@ class Ingestor:
         self.window = PowWindow()
         self.rejections = RejectionLog()
         self._keys: dict[str, ec.EllipticCurvePublicKey] = {}
+        self.lock_stats = custody.LockStats()
 
     def publish_window(self) -> None:
         events, bits = self.window.current()
@@ -303,9 +304,7 @@ class Ingestor:
                 merkle_root=hklib.merkle_root(leaves),
                 pow_nonce=body["pow_nonce"], pow_difficulty=body["pow_difficulty"])
             try:
-                async with self.pool.connection(timeout=5) as conn:
-                    async with conn.transaction():
-                        previous, current = await custody.append(conn, link)   # 7 (rejeu)
+                recorded = await custody.record(self.pool, link)              # 7 (rejeu : batch_id UNIQUE)
             except custody.Replay:
                 raise Rejected(409, "replay") from None
         except Rejected as rejected:
@@ -314,11 +313,13 @@ class Ingestor:
             self.metrics.batches.labels(result="error").inc()
             return 503, {"status": "error", "detail": "stockage indisponible"}
 
+        self.lock_stats.add(recorded)
         self.metrics.ingestion_seconds.observe(time.perf_counter() - started)
         self.metrics.logs_accepted.inc(link.event_count)
         self.metrics.batches.labels(result="accepted").inc()
         return 202, {"status": "accepted", "batch_id": link.batch_id, "event_count": link.event_count,
-                     "merkle_root": link.merkle_root, "previous_hash": previous, "current_hash": current}
+                     "merkle_root": link.merkle_root, "previous_hash": recorded.previous_hash,
+                     "current_hash": recorded.current_hash}
 
     def check_signature(self, body: dict, fingerprint: str, payload: bytes) -> None:
         """Contrôle 5 : ECDSA P-256/SHA-256 (DER, Base64) sur les octets du tableau `logs` canonique.
