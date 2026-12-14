@@ -242,3 +242,49 @@ def test_empreinte_attendue_vide_refuse_tout(batch):
     ingestor.settings = type("S", (), {"generator_key_fingerprint": "", "hmac_key": "t"})()
     with pytest.raises(Rejected):
         ingestor.check_key(batch)
+
+
+# --- contrôle 5 : signature ------------------------------------------------------------------
+
+def _check_signature(batch):
+    ingestor = _ingestor()
+    fingerprint = ingestor.check_key(batch)
+    _, payload = ingest.check_payload_hash(batch)
+    ingestor.check_signature(batch, fingerprint, payload)
+
+
+def test_signature_du_corpus_valide(batch):
+    _check_signature(batch)
+
+
+def test_meme_verdict_que_hklib_sur_tout_le_corpus():
+    from app import hklib
+    for path in sorted(_corpus().glob("0*.json")):
+        b = json.loads(path.read_text(encoding="utf-8"))
+        if hklib.payload_hash(b["logs"]) != b["payload_hash"]:
+            continue
+        expected = hklib.verify_signature(hklib.load_public_key(b["public_key"]), b["logs"], b["signature"])
+        try:
+            _check_signature(b)
+            got = True
+        except Rejected:
+            got = False
+        assert got == expected, path.name
+
+
+@pytest.mark.parametrize("signature", [
+    pytest.param("A" * 81, id="base64 mal paddé"),
+    pytest.param("AAAA" * 24, id="octets qui ne sont pas du DER"),
+])
+def test_signature_illisible_refusee_en_403(batch, signature):
+    batch["signature"] = signature
+    with pytest.raises(Rejected) as info:
+        _check_signature(batch)
+    assert (info.value.code, info.value.cause) == (403, "signature")
+
+
+def test_corpus_04_signature_invalide():
+    b = json.loads((_corpus() / "04-invalid-signature-batch.json").read_text(encoding="utf-8"))
+    with pytest.raises(Rejected) as info:
+        _check_signature(b)
+    assert info.value.cause == "signature"

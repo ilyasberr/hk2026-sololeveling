@@ -13,6 +13,7 @@ Règles tenues ici :
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -21,6 +22,10 @@ import time
 from collections import deque
 from datetime import datetime
 from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import hklib
 
@@ -238,6 +243,7 @@ class Ingestor:
         self.metrics = metrics
         self.window = PowWindow()
         self.rejections = RejectionLog()
+        self._keys: dict[str, ec.EllipticCurvePublicKey] = {}
 
     def publish_window(self) -> None:
         events, bits = self.window.current()
@@ -275,9 +281,29 @@ class Ingestor:
             self.check_pow(body)                                         # 2
             canon, payload = check_payload_hash(body)                    # 3
             fingerprint = self.check_key(body)                           # 4
+            self.check_signature(body, fingerprint, payload)             # 5
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôles 5 à 7 en cours de développement (V1)"}
+        return 501, {"status": "pending", "detail": "contrôles 6 et 7 en cours de développement (V1)"}
+
+    def check_signature(self, body: dict, fingerprint: str, payload: bytes) -> None:
+        """Contrôle 5 : ECDSA P-256/SHA-256 (DER, Base64) sur les octets du tableau `logs` canonique.
+
+        Même calcul que hklib.verify_signature, mais sur les octets déjà produits au contrôle 3.
+        La clé n'est chargée qu'après le contrôle 4 : ses octets ont alors l'empreinte de
+        confiance. Elle est gardée en cache par empreinte.
+        """
+        key = self._keys.get(fingerprint)
+        if key is None:
+            try:
+                key = hklib.load_public_key(body["public_key"])
+            except Exception:  # noqa: BLE001 - clé non P-256 ou illisible : jamais un 500
+                raise Rejected(403, "signature") from None
+            self._keys[fingerprint] = key
+        try:
+            key.verify(base64.b64decode(body["signature"], validate=True), payload, ec.ECDSA(hashes.SHA256()))
+        except (InvalidSignature, ValueError):
+            raise Rejected(403, "signature") from None
 
     def check_key(self, body: dict) -> str:
         """Contrôle 4 : la clé de l'enveloppe n'est pas une autorité ; seule compte son empreinte.
