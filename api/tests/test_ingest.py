@@ -1,0 +1,127 @@
+"""Tests unitaires des contrôles d'ingestion (sans base ni réseau).
+
+Depuis le dossier d'équipe :  python -m pytest api/tests -q
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app import ingest  # noqa: E402
+from app.ingest import Rejected  # noqa: E402
+
+
+def _corpus() -> Path:
+    env = os.environ.get("HK_KIT_CORPUS")
+    if env:
+        return Path(env)
+    for parent in Path(__file__).resolve().parents:
+        for candidate in parent.glob("*/KIT/sample-corpus"):
+            return candidate
+    pytest.skip("KIT/sample-corpus introuvable : définir HK_KIT_CORPUS")
+
+
+@pytest.fixture()
+def batch() -> dict:
+    return json.loads((_corpus() / "01-normal-batch.json").read_text(encoding="utf-8"))
+
+
+def structure_code(body, raw: bytes | None = None):
+    raw = json.dumps(body).encode() if raw is None else raw
+    try:
+        ingest.check_structure(body, raw)
+        return "ok"
+    except Rejected as rejected:
+        assert rejected.cause == "structure"
+        return rejected.code
+
+
+# --- contrôle 1 : structure ------------------------------------------------------------
+
+def test_lot_du_corpus_a_une_structure_valide(batch):
+    assert structure_code(batch) == "ok"
+
+
+@pytest.mark.parametrize("mutate", [
+    pytest.param(lambda b: b.pop("signature"), id="champ manquant"),
+    pytest.param(lambda b: b.update(extra=1), id="champ en trop"),
+    pytest.param(lambda b: b.update(logs=[]), id="0 événement"),
+    pytest.param(lambda b: b.update(logs=b["logs"] * 51), id="510 événements"),
+    pytest.param(lambda b: b.update(batch_id="pas-un-uuid"), id="batch_id invalide"),
+    pytest.param(lambda b: b.update(created_at="2026-01-15T10:00:00"), id="date sans fuseau"),
+    pytest.param(lambda b: b.update(created_at="2026-02-30T10:00:00Z"), id="30 février"),
+    pytest.param(lambda b: b.update(created_at="2026-12-31T23:59:60Z"), id="seconde 60"),
+    pytest.param(lambda b: b.update(payload_hash=b["payload_hash"].upper()), id="hash en majuscules"),
+    pytest.param(lambda b: b.update(public_key="%%%" * 30), id="clé hors base64"),
+    pytest.param(lambda b: b.update(pow_nonce=13.0), id="nonce flottant"),
+    pytest.param(lambda b: b.update(pow_nonce=True), id="nonce booléen"),
+    pytest.param(lambda b: b.update(pow_nonce=-1), id="nonce négatif"),
+    pytest.param(lambda b: b.update(pow_nonce=2**63), id="nonce hors bigint"),
+    pytest.param(lambda b: b.update(pow_difficulty=7), id="difficulté 7"),
+    pytest.param(lambda b: b.update(pow_challenge="court"), id="défi trop court"),
+    pytest.param(lambda b: b.update(logs={"a": 1}), id="logs n'est pas une liste"),
+    pytest.param(lambda b: b["logs"][0].pop("free_text"), id="événement incomplet"),
+    pytest.param(lambda b: b["logs"][0].update(extra="x"), id="événement avec champ en trop"),
+    pytest.param(lambda b: b["logs"][0].update(log_id="x"), id="log_id invalide"),
+    pytest.param(lambda b: b["logs"][0].update(status="200"), id="status en texte"),
+    pytest.param(lambda b: b["logs"][0].update(status=True), id="status booléen"),
+    pytest.param(lambda b: b["logs"][0].update(status=600), id="status 600"),
+    pytest.param(lambda b: b["logs"][0].update(source_type="ftp"), id="source_type inconnu"),
+    pytest.param(lambda b: b["logs"][0].update(source_type=["http"]), id="source_type liste"),
+    pytest.param(lambda b: b["logs"][0].update(event_type={"x": 1}), id="event_type objet"),
+    pytest.param(lambda b: b["logs"][0].update(free_text="x" * 4097), id="free_text trop long"),
+    pytest.param(lambda b: b["logs"][0].update(actor=""), id="actor vide"),
+    pytest.param(lambda b: b["logs"][0].update(timestamp="hier"), id="timestamp invalide"),
+])
+def test_structure_refusee_en_422(batch, mutate):
+    mutate(batch)
+    assert structure_code(batch) == 422
+
+
+def test_corps_non_json_ou_non_objet():
+    for raw in (b"", b"pas du json", b"[1,2]", b"\xff\xfe", b'"texte"'):
+        assert structure_code(ingest.decode_body(raw), raw) == 422
+
+
+def test_nan_refuse(batch):
+    raw = json.dumps(batch).replace('"status": 200', '"status": NaN', 1).encode()
+    assert ingest.decode_body(raw) is None
+
+
+def test_surrogate_isole_refuse(batch):
+    batch["logs"][0]["free_text"] = "\ud800"
+    raw = json.dumps(batch).encode()               # json.dumps l'écrit « \ud800 »
+    body = ingest.decode_body(raw)
+    assert structure_code(body, raw) == 422
+
+
+def test_emoji_echappe_accepte(batch):
+    batch["logs"][0]["free_text"] = "ok \U0001F600"
+    raw = json.dumps(batch).encode()               # paire de surrogates valide
+    assert structure_code(ingest.decode_body(raw), raw) == "ok"
+
+
+def test_corps_trop_gros():
+    assert ingest.decode_body(b" " * (ingest.MAX_BODY_BYTES + 1)) is None
+
+
+def test_dates_acceptees():
+    for value in ("2026-12-14T10:00:00Z", "2026-12-14t10:00:00z", "2026-12-14T10:00:00.123456789Z",
+                  "2026-12-14T10:00:00+02:00"):
+        assert ingest.parse_datetime(value) is not None, value
+
+
+# --- fenêtre PoW -------------------------------------------------------------------------
+
+def test_fenetre_pow_seuil_et_retour():
+    window = ingest.PowWindow()
+    window.add(20_000, now=100.0)
+    assert window.current(now=100.0) == (20_000, 6)          # 20 000 : encore 6 bits
+    window.add(500, now=100.5)
+    assert window.current(now=100.5) == (20_500, 8)          # au-delà : 8 bits
+    assert window.current(now=101.2) == (500, 6)             # le premier lot est sorti
+    assert window.current(now=101.6) == (0, 6)               # retour à 6 sans nouveau lot

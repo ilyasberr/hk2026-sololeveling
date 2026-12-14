@@ -1,0 +1,259 @@
+"""Réception des lots : les 7 contrôles de SUJET.md (partie 2), dans l'ordre.
+
+    1 structure 422 · 2 PoW 429 · 3 hash 422 · 4 clé 403 · 5 signature 403 · 6 horloge 422 · 7 rejeu 409
+
+Règles tenues ici :
+  - on lit les octets reçus et on les décode avec `json.loads`, sans conversion de type :
+    hash, signature et feuilles Merkle portent sur le JSON reçu ;
+  - au premier contrôle raté, rien n'est écrit dans `events`, `custody` ni MinIO ; seule une
+    preuve minimale part dans `rejections` (jamais le contenu du lot) ;
+  - les messages d'erreur sont génériques : ils ne recopient rien de ce qui a été reçu.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from collections import deque
+from datetime import datetime
+from typing import Any
+
+from . import hklib
+
+MAX_BODY_BYTES = 8 * 1024 * 1024      # 500 événements de 4 096 caractères tiennent largement
+MAX_EVENTS = 500
+MAX_POW_NONCE = 2**63 - 1             # custody.pow_nonce est un bigint
+
+POW_WINDOW_SECONDS = 1.0
+POW_THRESHOLD_EVENTS = 20_000         # au-delà (strictement), 8 bits ; sinon 6
+POW_BITS_NORMAL = 6
+POW_BITS_HIGH = 8
+
+ENVELOPE_KEYS = frozenset({
+    "batch_id", "created_at", "source_module", "public_key", "payload_hash", "signature",
+    "pow_challenge", "pow_nonce", "pow_difficulty", "logs"})
+EVENT_KEYS = frozenset({
+    "log_id", "timestamp", "source_type", "source_node", "src_ip", "dst_ip", "subject_id",
+    "actor", "action", "status", "free_text", "event_type"})
+SOURCE_TYPES = frozenset({"http", "ssh", "db"})
+EVENT_TYPES = frozenset({"normal", "ddos", "brute_force", "sqli", "secret_leak"})
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+# RFC 3339 « date-time » : fuseau obligatoire (Z ou ±hh:mm).
+DATETIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})")
+
+MESSAGES = {
+    "structure": "lot mal formé",
+    "pow": "preuve de travail insuffisante",
+    "hash": "empreinte du contenu incorrecte",
+    "key": "clé non autorisée",
+    "signature": "signature invalide",
+    "clock": "horodatage hors de la fenêtre autorisée",
+    "replay": "lot déjà accepté",
+}
+
+
+class Rejected(Exception):
+    def __init__(self, code: int, cause: str) -> None:
+        super().__init__(cause)
+        self.code = code
+        self.cause = cause
+
+
+# --- contrôle 1 : structure ---------------------------------------------------------
+
+def _no_constant(_name: str) -> Any:
+    raise ValueError("NaN et Infinity sont refusés")
+
+
+def _is_str(value: Any, low: int, high: int) -> bool:
+    return type(value) is str and low <= len(value) <= high
+
+
+def _is_int(value: Any) -> bool:
+    return type(value) is int          # exclut bool (sous-classe d'int) et float
+
+
+def parse_datetime(value: Any) -> datetime | None:
+    """Date RFC 3339 avec fuseau, réellement valide (pas de 30 février ni de seconde 60)."""
+    if type(value) is not str or not DATETIME_RE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("t", "T").replace("z", "Z"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _event_ok(event: Any) -> bool:
+    return (
+        type(event) is dict and event.keys() == EVENT_KEYS
+        and type(event["log_id"]) is str and UUID_RE.fullmatch(event["log_id"]) is not None
+        and parse_datetime(event["timestamp"]) is not None
+        and type(event["source_type"]) is str and event["source_type"] in SOURCE_TYPES
+        and _is_str(event["source_node"], 1, 64)
+        and _is_str(event["src_ip"], 2, 45)
+        and _is_str(event["dst_ip"], 2, 45)
+        and _is_str(event["subject_id"], 1, 128)
+        and _is_str(event["actor"], 1, 128)
+        and _is_str(event["action"], 1, 512)
+        and _is_int(event["status"]) and 0 <= event["status"] <= 599
+        and _is_str(event["free_text"], 0, 4096)
+        and type(event["event_type"]) is str and event["event_type"] in EVENT_TYPES
+    )
+
+
+def decode_body(raw: bytes) -> Any:
+    """Décode le corps ; None s'il n'est pas du JSON acceptable."""
+    if len(raw) > MAX_BODY_BYTES:
+        return None
+    try:
+        return json.loads(raw, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return None
+
+
+def check_structure(body: Any, raw: bytes) -> datetime:
+    """Contrôle 1 (schémas batch et event). Retourne `created_at` décodé."""
+    if type(body) is not dict or body.keys() != ENVELOPE_KEYS:
+        raise Rejected(422, "structure")
+    created_at = parse_datetime(body["created_at"])
+    logs = body["logs"]
+    if not (
+        type(body["batch_id"]) is str and UUID_RE.fullmatch(body["batch_id"])
+        and created_at is not None
+        and _is_str(body["source_module"], 1, 64)
+        and _is_str(body["public_key"], 80, 1024) and B64_RE.fullmatch(body["public_key"])
+        and type(body["payload_hash"]) is str and HEX64_RE.fullmatch(body["payload_hash"])
+        and _is_str(body["signature"], 80, 256) and B64_RE.fullmatch(body["signature"])
+        and _is_str(body["pow_challenge"], 8, 128)
+        and _is_int(body["pow_nonce"]) and 0 <= body["pow_nonce"] <= MAX_POW_NONCE
+        and _is_int(body["pow_difficulty"]) and body["pow_difficulty"] in (6, 8)
+        and type(logs) is list and 1 <= len(logs) <= MAX_EVENTS
+        and all(_event_ok(event) for event in logs)
+    ):
+        raise Rejected(422, "structure")
+    # Un « \uD800 » isolé passe json.loads mais ne s'encode pas en UTF-8 : la canonicalisation
+    # échouerait plus loin. On ne paie ce contrôle que si le corps contient un échappement \uD...
+    if b"\\ud" in raw or b"\\uD" in raw:
+        try:
+            hklib.canonical_json(body)
+        except UnicodeEncodeError:
+            raise Rejected(422, "structure") from None
+    return created_at
+
+
+# --- fenêtre glissante de la preuve de travail -------------------------------------
+
+class PowWindow:
+    """Événements reçus pendant la dernière seconde (tous les lots, refusés compris)."""
+
+    def __init__(self) -> None:
+        self._entries: deque[tuple[float, int]] = deque()
+        self._total = 0
+
+    def _prune(self, now: float) -> None:
+        limit = now - POW_WINDOW_SECONDS
+        while self._entries and self._entries[0][0] <= limit:
+            self._total -= self._entries.popleft()[1]
+
+    def add(self, events: int, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        self._prune(now)
+        if events:
+            self._entries.append((now, events))
+            self._total += events
+
+    def current(self, now: float | None = None) -> tuple[int, int]:
+        """(événements dans la fenêtre, bits exigés)."""
+        self._prune(time.monotonic() if now is None else now)
+        bits = POW_BITS_HIGH if self._total > POW_THRESHOLD_EVENTS else POW_BITS_NORMAL
+        return self._total, bits
+
+
+# --- preuves minimales des refus ------------------------------------------------------
+
+class RejectionLog:
+    """Tampon des lignes `rejections`, écrit par paquets pour tenir un flot de faux lots."""
+
+    MAX_BUFFER = 100_000
+
+    def __init__(self) -> None:
+        self._rows: list[tuple[str | None, str, str, int]] = []
+        self.dropped = 0
+
+    def add(self, batch_id: str | None, sender_pseudo: str, cause: str, code: int) -> None:
+        if len(self._rows) >= self.MAX_BUFFER:
+            self.dropped += 1
+            return
+        self._rows.append((batch_id, sender_pseudo, cause, code))
+
+    async def flush(self, pool) -> None:
+        if not self._rows:
+            return
+        rows, self._rows = self._rows, []
+        try:
+            async with pool.connection(timeout=2) as conn:
+                async with conn.cursor() as cur:
+                    async with cur.copy("COPY rejections (batch_id, sender_pseudo, cause, http_code) FROM STDIN") as copy:
+                        for row in rows:
+                            await copy.write_row(row)
+        except Exception:  # noqa: BLE001 - base indisponible : on remet les lignes en tête du tampon
+            self._rows = rows + self._rows
+            del self._rows[self.MAX_BUFFER:]
+
+    async def run(self, pool, interval: float = 0.2) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self.flush(pool)
+
+
+# --- chaîne des contrôles --------------------------------------------------------------
+
+class Ingestor:
+    def __init__(self, settings, metrics) -> None:
+        self.settings = settings
+        self.metrics = metrics
+        self.window = PowWindow()
+        self.rejections = RejectionLog()
+
+    def publish_window(self) -> None:
+        events, bits = self.window.current()
+        self.metrics.pow_window_events.set(events)
+        self.metrics.pow_difficulty.set(bits)
+
+    async def run_gauges(self, interval: float = 0.2) -> None:
+        """La difficulté doit redescendre à 6 après un pic, même sans nouveau lot."""
+        while True:
+            self.publish_window()
+            await asyncio.sleep(interval)
+
+    def _reject(self, body: Any, client_ip: str, rejected: Rejected) -> tuple[int, dict]:
+        batch_id = None
+        source_module = ""
+        if type(body) is dict:
+            if type(body.get("batch_id")) is str and UUID_RE.fullmatch(body["batch_id"]):
+                batch_id = body["batch_id"]
+            if type(body.get("source_module")) is str:
+                source_module = body["source_module"][:64]
+        sender = hklib.pseudonym(self.settings.hmac_key, f"{source_module}|{client_ip}")
+        self.rejections.add(batch_id, sender, rejected.cause, rejected.code)
+        self.metrics.rejections.labels(cause=rejected.cause).inc()
+        self.metrics.batches.labels(result="rejected").inc()
+        return rejected.code, {"status": "rejected", "cause": rejected.cause, "detail": MESSAGES[rejected.cause]}
+
+    async def handle(self, raw: bytes, client_ip: str) -> tuple[int, dict]:
+        body = decode_body(raw)
+        received = len(body["logs"]) if type(body) is dict and type(body.get("logs")) is list else 0
+        self.metrics.logs_received.inc(received)
+        self.window.add(received)
+        self.publish_window()
+        try:
+            check_structure(body, raw)                                   # 1
+        except Rejected as rejected:
+            return self._reject(body, client_ip, rejected)
+        return 501, {"status": "pending", "detail": "contrôles 2 à 7 en cours de développement (V1)"}

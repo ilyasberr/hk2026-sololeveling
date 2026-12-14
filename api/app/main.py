@@ -32,6 +32,8 @@ from minio import Minio
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from psycopg_pool import AsyncConnectionPool
 
+from .ingest import Ingestor
+
 BUCKET = "logs"
 NODES = ("n1", "n2", "n3")
 
@@ -199,11 +201,17 @@ async def lifespan(app: FastAPI):
         for node in NODES
     }
     _init_label_sets()
-    watchers = [asyncio.create_task(storage_watch(app)), asyncio.create_task(db_watch(app))]
-    # À vous : démarrer ici vos tâches de fond (vérificateur d'intégrité, réplication...).
+    app.state.ingestor = Ingestor(settings, metrics)
+    watchers = [
+        asyncio.create_task(storage_watch(app)),
+        asyncio.create_task(db_watch(app)),
+        asyncio.create_task(app.state.ingestor.rejections.run(app.state.db)),
+        asyncio.create_task(app.state.ingestor.run_gauges()),
+    ]
     yield
     for watcher in watchers:
         watcher.cancel()
+    await app.state.ingestor.rejections.flush(app.state.db)
     await app.state.db.close()
 
 
@@ -253,7 +261,11 @@ def todo(part: str) -> JSONResponse:
 
 @app.post("/ingest/batch")
 async def ingest_batch(request: Request):
-    return todo("partie 2")
+    """Partie 2 : les 7 contrôles dans l'ordre (voir app/ingest.py)."""
+    raw = await request.body()
+    client_ip = request.client.host if request.client else ""
+    code, body = await request.app.state.ingestor.handle(raw, client_ip)
+    return JSONResponse(body, status_code=code)
 
 
 @app.get("/storage/status")
