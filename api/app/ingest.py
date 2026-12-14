@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -273,9 +274,25 @@ class Ingestor:
             check_structure(body, raw)                                   # 1
             self.check_pow(body)                                         # 2
             canon, payload = check_payload_hash(body)                    # 3
+            fingerprint = self.check_key(body)                           # 4
         except Rejected as rejected:
             return self._reject(body, client_ip, rejected)
-        return 501, {"status": "pending", "detail": "contrôles 4 à 7 en cours de développement (V1)"}
+        return 501, {"status": "pending", "detail": "contrôles 5 à 7 en cours de développement (V1)"}
+
+    def check_key(self, body: dict) -> str:
+        """Contrôle 4 : la clé de l'enveloppe n'est pas une autorité ; seule compte son empreinte.
+
+        Elle doit valoir HK_GENERATOR_KEY_FINGERPRINT (SHA-256 hex des octets DER).
+        Un base64 mal paddé lève binascii.Error (sous-classe de ValueError) : refus 403.
+        """
+        try:
+            fingerprint = hklib.key_fingerprint(body["public_key"])
+        except ValueError:
+            raise Rejected(403, "key") from None
+        expected = self.settings.generator_key_fingerprint
+        if not expected or not hmac.compare_digest(fingerprint, expected):
+            raise Rejected(403, "key")
+        return fingerprint
 
     def check_pow(self, body: dict) -> None:
         """Contrôle 2 : PoW sur le payload_hash ANNONCÉ, à la difficulté exigée par le serveur.

@@ -217,3 +217,28 @@ def test_accents_non_echappes_comme_le_generateur(batch):
     batch["logs"][0]["free_text"] = "Échec d’authentification"
     batch["payload_hash"] = hklib.payload_hash(batch["logs"])
     ingest.check_payload_hash(batch)
+
+
+# --- contrôle 4 : clé -----------------------------------------------------------------------
+
+def test_cle_dev_acceptee(batch):
+    assert _ingestor().check_key(batch) == _Settings.generator_key_fingerprint
+
+
+@pytest.mark.parametrize("public_key", [
+    pytest.param("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "A" * 88, id="autre clé bien formée"),
+    pytest.param("A" * 81, id="base64 mal paddé"),
+    pytest.param("AAAA" * 21, id="octets qui ne sont pas une clé"),
+])
+def test_autre_cle_refusee_en_403(batch, public_key):
+    batch["public_key"] = public_key
+    with pytest.raises(Rejected) as info:
+        _ingestor().check_key(batch)
+    assert (info.value.code, info.value.cause) == (403, "key")
+
+
+def test_empreinte_attendue_vide_refuse_tout(batch):
+    ingestor = _ingestor()
+    ingestor.settings = type("S", (), {"generator_key_fingerprint": "", "hmac_key": "t"})()
+    with pytest.raises(Rejected):
+        ingestor.check_key(batch)
