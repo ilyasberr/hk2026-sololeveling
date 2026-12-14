@@ -1,13 +1,34 @@
+# Secrets locaux : jamais versionnés ni remis
 .env
-.venv/
-__pycache__/
-*.pyc
+.env.*
+!.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+keys/
+
+# Réglages personnels de l'assistant (contiennent des chemins locaux)
+.claude/
+
+# Environnements Python et caches
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Données, sorties et rapports locaux
 data/
 tmp/
 *.log
-PUBLIC_VALIDATION_REPORT.json
-
+lot*.json
 PREFLIGHT_REPORT.json
-.claude/
+PUBLIC_VALIDATION_REPORT.json
+HK2026_*.zip
+HK2026_*.sha256
